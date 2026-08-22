@@ -1,0 +1,4 @@
+# PDFs can be pure-ASCII inside (uncompressed streams), which lets autocrlf
+# treat them as text; any line-ending conversion shifts xref byte offsets and
+# corrupts the file. Force binary.
+*.pdf binary

@@ -1,0 +1,1161 @@
+// GnomeStack - Prisma schema (Substack-style paid newsletters on the DCAPI).
+// Money is ALWAYS Decimal(18,2) - never Float. See src/lib/money.ts.
+// Double-entry ledger: every LedgerTxn's postings sum to zero.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// --- Auth.js (NextAuth v5) adapter models ---
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  role          Role      @default(USER)
+  // Discord profile snapshot
+  discordId     String?   @unique
+  // Public profile (creator + reader)
+  displayName   String?
+  bio           String?   @db.VarChar(500)
+  avatarUrl     String?
+  // Unique public @handle: author URLs become /u/handle instead of an opaque
+  // cuid. Lowercase slug, optional (cuid URLs keep working as a fallback).
+  handle        String?   @unique
+  // Reader-configured Discord delivery: new posts from publications this user
+  // subscribes to or follows are announced to this webhook (their own channel).
+  discordWebhookUrl String?
+  // Gamification (driven by supporting publications; see src/lib/xp.ts / cosmetics.ts / badges.ts)
+  xp                  Int     @default(0) // lifetime XP
+  totalSupported      Decimal @default(0) @db.Decimal(18, 2) // Σ net spent on subs/passes/unlocks (leaderboard rank)
+  purchaseCount       Int     @default(0)
+  nameColor           String? // equipped cosmetic id (null = default)
+  nameEffect          String?
+  featuredBadge       String?
+  hideFromLeaderboard Boolean @default(false)
+  hideAiSlop          Boolean @default(false) // reader preference: hide AI-slop-flagged posts/publications
+  stretchyAvatars     Boolean @default(false) // viewer preference: stretch comment avatars to fill the comment (the old bug, kept as opt-in)
+  // ToS
+  acceptedTosAt DateTime?
+  // Account moderation (admin "Users"). NONE = normal. SUSPENDED = reversible
+  // lockout: hidden from the public site (their publications + posts + comments
+  // disappear via read-time filters) and locked out of every page/action, but may
+  // still sign in to read the notice. BANNED = permanent: additionally refused at
+  // sign-in (their live sessions are deleted on ban). Cascade to their content is
+  // DERIVED at read time (see src/lib/moderation.ts), never written onto each row.
+  moderation       ModerationStatus @default(NONE)
+  moderatedAt      DateTime?
+  moderatedById    String?
+  moderationReason String?          @db.VarChar(500)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts      Account[]
+  sessions      Session[]
+  minecraftLink MinecraftLink?
+  ledgerAccount LedgerAccount?
+  verifications LinkVerification[]
+  withdrawals   Withdrawal[]
+
+  // Publishing
+  publications     Publication[]       @relation("PublicationOwner")
+  posts            Post[]              @relation("PostAuthor")
+  subscriptions    Subscription[] // as subscriber
+  passes           Pass[] // as holder
+  postUnlocks      PostUnlock[]
+  follows          Follow[]
+  comments         PostComment[]
+  likes            PostLike[]
+  bookmarks        Bookmark[]
+  awardsSent       PostAward[]         @relation("AwardSender")
+  awardsReceived   PostAward[]         @relation("AwardAuthor")
+  payoutsRequested PublicationPayout[] @relation("PayoutRequester")
+  notifications    Notification[]
+  postViews        PostView[]
+  reportsFiled     Report[]            @relation("ReportReporter")
+  pollVotes        PollVote[]          @relation("PollVoter")
+
+  // Collaboration (publication members + revenue sharing)
+  publicationMemberships PublicationMember[] @relation("PublicationMembership")
+  publicationInvitesSent PublicationMember[] @relation("PublicationMemberInviter")
+  postRevenueShares      PostRevenueShare[]  @relation("PostRevenueShare")
+
+  @@index([hideFromLeaderboard, totalSupported])
+  @@index([moderation])
+}
+
+// Admin content/account moderation severity. Shared by User and Post (publications
+// carry SUSPENDED/BANNED in their own PublicationStatus). NONE = visible/allowed.
+// SUSPENDED = reversible takedown. BANNED = permanent takedown (a banned user can
+// never sign in again). Visibility effect is identical for SUSPENDED and BANNED;
+// they differ in intent, the restore affordance, and (for users) sign-in.
+enum ModerationStatus {
+  NONE
+  SUSPENDED
+  BANNED
+}
+
+// A reader's report of content (the Terms promise reporting; this is the queue).
+// Reactive moderation only: rows wait for an admin, nothing is auto-actioned.
+model Report {
+  id           String           @id @default(cuid())
+  reporterId   String
+  targetType   ReportTargetType
+  targetId     String
+  reason       String           @db.VarChar(1000)
+  status       ReportStatus     @default(OPEN)
+  resolvedById String?
+  resolvedAt   DateTime?
+  resolution   String?          @db.VarChar(1000)
+  createdAt    DateTime         @default(now())
+
+  reporter User @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([targetType, targetId])
+}
+
+enum ReportTargetType {
+  POST
+  PUBLICATION
+  COMMENT
+}
+
+enum ReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// Authorization roles. USER = default (no admin surface). The middle roles are
+// read-only with scoping (see src/lib/rbac.ts); ADMIN is full read+write
+// operational admin; SUPER_ADMIN is the owner: unremovable, rooted in the
+// SUPER_ADMIN_MC_UUIDS env allowlist, and the only role that manages other roles.
+// (Site-wide role; publication membership is the separate PublicationRole.)
+enum Role {
+  USER
+  MODERATOR // read + respond to content reports only
+  NETWORK_STAFF // DemocracyCraft staff: read-only, full audit visibility
+  GOVERNMENT_OFFICIAL // read-only; same scope as NETWORK_STAFF (kept distinct for audit labeling)
+  LEGAL // read-only across operational areas (not site control or admin management)
+  ADMIN // full operational admin (read+write); assignable/removable
+  SUPER_ADMIN // the owner; unremovable; manages ADMINs
+}
+
+// --- Minecraft linking & verification ---
+
+model MinecraftLink {
+  id         String     @id @default(cuid())
+  userId     String     @unique
+  uuid       String     @unique // Minecraft UUID (verified owner)
+  playerName String
+  status     LinkStatus @default(ACTIVE)
+  linkedAt   DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum LinkStatus {
+  ACTIVE
+  REVOKED
+}
+
+// A pending "pay this exact unique amount to GnomeStack to prove ownership" challenge.
+model LinkVerification {
+  id               String             @id @default(cuid())
+  userId           String
+  amount           Decimal            @db.Decimal(18, 2)
+  status           VerificationStatus @default(PENDING)
+  expiresAt        DateTime
+  resolvedUuid     String?
+  resolvedName     String?
+  depositPostingId BigInt?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, amount])
+  @@index([userId])
+}
+
+enum VerificationStatus {
+  PENDING
+  RESOLVED
+  EXPIRED
+  CANCELLED
+}
+
+// --- Double-entry ledger ---
+
+// Accounts:
+//   USER         - one per user, their wallet balance (key=null, userId set)
+//   PUBLICATION  - per-publication earnings escrow (key="PUBLICATION:<publicationId>")
+//   FEE          - accumulated 2% platform-fee revenue (key="FEE")
+//   OPERATING    - owner capital / float seeded at bootstrap (key="OPERATING")
+//   EXTERNAL     - boundary with the real Minecraft economy (key="EXTERNAL")
+//   UNATTRIBUTED - incoming money we can't attribute yet (key="UNATTRIBUTED")
+model LedgerAccount {
+  id        String            @id @default(cuid())
+  type      LedgerAccountType
+  userId    String?           @unique
+  key       String?           @unique // for singleton / per-publication accounts
+  balance   Decimal           @default(0) @db.Decimal(18, 2)
+  // USER-wallet hold clock: when the balance first went positive from zero, so the hourly
+  // auto-return sweep can bounce funds that have sat too long (minimize custody / balance tax).
+  // Age from first inflow, never reset by later deposits/spends; cleared to null when the wallet
+  // drains to zero. Maintained by the ledger adapter's afterAccountUpdate hook; USER-only.
+  fundsHeldSince DateTime?
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  user     User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  postings LedgerPosting[]
+
+  @@index([type, fundsHeldSince])
+}
+
+enum LedgerAccountType {
+  USER
+  PUBLICATION
+  FEE
+  OPERATING
+  EXTERNAL
+  UNATTRIBUTED
+}
+
+model LedgerTxn {
+  id        String        @id @default(cuid())
+  type      LedgerTxnType
+  memo      String?
+  metadata  Json?
+  createdAt DateTime      @default(now())
+
+  postings   LedgerPosting[]
+  withdrawal Withdrawal?
+
+  @@index([createdAt])
+}
+
+enum LedgerTxnType {
+  DEPOSIT // real money in -> USER wallet
+  WITHDRAWAL // USER wallet (or firm FEE/OPERATING) -> real money out
+  SUBSCRIPTION // USER wallet -> PUBLICATION escrow (+ FEE): new sub or renewal
+  PASS // USER wallet -> PUBLICATION escrow (+ FEE): prepaid access window
+  POST_UNLOCK // USER wallet -> PUBLICATION escrow (+ FEE): single-post purchase
+  AWARD // USER wallet -> PUBLICATION member escrow (post author): a reader tip/award
+  PAYOUT // PUBLICATION escrow -> real money out (creator payout)
+  SEED // bootstrap: seed OPERATING with custodial baseline
+  ADJUSTMENT // refunds, manual firm outflow mirror, corrections
+  TAX // recurring server balance tax, apportioned pro-rata across held funds -> EXTERNAL
+}
+
+// Inbound estate transfer (cross-site money-in from another Gnome firm), credited
+// to a user's wallet. Idempotent on the GnomePay-supplied key so a retried leg
+// never double-credits.
+model MoneyCredit {
+  id             String   @id @default(cuid())
+  userId         String
+  amount         Decimal  @db.Decimal(18, 2)
+  idempotencyKey String   @unique
+  ledgerTxnId    String?
+  ref            String?
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+}
+
+model LedgerPosting {
+  id           String  @id @default(cuid())
+  txnId        String
+  accountId    String
+  amount       Decimal @db.Decimal(18, 2) // signed: credit (+) / debit (-)
+  balanceAfter Decimal @db.Decimal(18, 2)
+
+  txn     LedgerTxn     @relation(fields: [txnId], references: [id], onDelete: Cascade)
+  account LedgerAccount @relation(fields: [accountId], references: [id])
+
+  @@index([accountId])
+  @@index([txnId])
+}
+
+// --- Treasury ingestion bookkeeping ---
+
+// Idempotency guard: one row per DCAPI posting we've already processed.
+model ProcessedPosting {
+  postingId     BigInt    @id // DCAPI TransactionItem.postingId
+  txnId         BigInt?
+  kind          String // DEPOSIT | VERIFICATION | UNATTRIBUTED | WITHDRAWAL_CONFIRM | PUBLICATION_PAYOUT_CONFIRM | FIRM_WITHDRAWAL_CONFIRM | FIRM_REVENUE | FIRM_OUTFLOW | IGNORED | QUARANTINED
+  amount        Decimal?  @db.Decimal(18, 2)
+  initiatorUuid String?
+  ledgerTxnId   String?
+  resolvedAt    DateTime? // when a parked UNATTRIBUTED deposit was later credited to a linked user
+  createdAt     DateTime  @default(now())
+
+  @@index([kind, resolvedAt])
+}
+
+// Singleton cursor for the poller.
+model IngestCursor {
+  id            Int       @id @default(1)
+  lastPostingId BigInt?
+  lastPolledAt  DateTime?
+  updatedAt     DateTime  @updatedAt
+}
+
+// Singleton site-wide kill switch (admin "Site control"). When `shutdown` is on,
+// every non-admin visitor sees the lockout screen with this message + colour.
+model SiteSettings {
+  id          Int      @id @default(1)
+  shutdown    Boolean  @default(false)
+  headline    String?
+  message     String?
+  bgColor     String?
+  // Payments-paused mode: a softer switch that blocks Treasury cash-in/out
+  // (deposits + withdrawals/payouts) but leaves reading, posting, and internal
+  // purchases working. Shows a banner instead of locking the whole site.
+  paymentsPaused  Boolean  @default(false)
+  paymentsMessage String?
+  // Featured media pinned to the very top of the public site (admin "Site control").
+  // An uploaded image or video shown above everything; `topMediaType` is the MIME
+  // (render decides <img> vs <video> by whether it starts with "video/").
+  topMediaEnabled  Boolean @default(false)
+  topMediaUrl      String?
+  topMediaType     String?
+  topMediaAlt      String?
+  topMediaLink     String? // optional click-through (internal "/..." or "https://..."); images only
+  topMediaAutoplay Boolean @default(true) // video: autoplay (forces muted for browser compatibility)
+  topMediaLoop     Boolean @default(true) // video: loop
+  // Global kill switch for user image/video uploads on comments. On by default;
+  // when off, the composer hides the affordance and both the upload route and the
+  // comment action reject media (text comments still work).
+  commentMediaEnabled Boolean @default(true)
+  // Global kill switch for inline image/video uploads inside post bodies. On by
+  // default; when off, the editor hides the Insert affordance and the upload route
+  // rejects kind=post. Existing inline media keeps rendering (mirrors comments).
+  postMediaEnabled Boolean @default(true)
+  // Global kill switch for reader awards/tips on posts. On by default; when off,
+  // the award control is hidden and the send-award action rejects.
+  awardsEnabled Boolean @default(true)
+  // DemocracyCraft news webhook: a Discord webhook URL an admin sets in Site control,
+  // then pushes any single post to from that post's admin moderation row (same embed
+  // as the publication/reader webhooks). The webhook points at the GnomeCorp channel
+  // registered with DemocracyCraft, which relays it into the server's #news channel.
+  // Blank falls back to ADMIN_DISCORD_WEBHOOK_URL.
+  adminWebhookUrl String?
+  // Worker-managed: set when the DCAPI Treasury is unreachable (auto-locks
+  // payments), cleared when it's back. Separate from the manual shutdown/payments
+  // toggles so the auto-lock never clobbers a manual one (effective = manual OR this).
+  treasuryDown     Boolean @default(false)
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+}
+
+// --- Withdrawals (USER wallet -> player) ---
+
+model Withdrawal {
+  id             String           @id @default(cuid())
+  userId         String
+  amount         Decimal          @db.Decimal(18, 2)
+  toUuid         String
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  ledgerTxnId    String?          @unique
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTxn LedgerTxn? @relation(fields: [ledgerTxnId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+}
+
+enum WithdrawalStatus {
+  PENDING
+  SENT
+  FAILED
+  NEEDS_RECONCILE
+}
+
+// Operator-initiated withdrawal of firm funds (FEE revenue first, then OPERATING
+// capital) to any MC player. Mirrors Withdrawal's reserve-then-send flow.
+model FirmWithdrawal {
+  id             String           @id @default(cuid())
+  adminId        String
+  targetUuid     String
+  targetName     String?
+  amount         Decimal          @db.Decimal(18, 2)
+  fromFee        Decimal          @db.Decimal(18, 2)
+  fromOperating  Decimal          @db.Decimal(18, 2)
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  ledgerTxnId    String?          @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([status])
+}
+
+// Player-initiated payout of their OWN wallet balance to any firm by name. The
+// firm is existence-checked via the to-firm 0-amount oracle before any reserve;
+// we cannot prove who OWNS the firm, so the UI requires an irreversibility ack.
+// Mirrors Withdrawal's reserve-then-send flow (USER wallet -> EXTERNAL, then a
+// real to-firm transfer). Self-contained (no FK relations) so the money record
+// survives user deletion, and the poller MUST match dcapiTxnId -> confirm only.
+model FirmPayout {
+  id             String           @id @default(cuid())
+  userId         String
+  amount         Decimal          @db.Decimal(18, 2)
+  toFirm         String
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  ledgerTxnId    String?          @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([userId])
+  @@index([status])
+}
+
+// --- Publishing: publications, posts, monetization ---
+
+model Publication {
+  id            String            @id @default(cuid())
+  slug          String            @unique
+  ownerId       String
+  title         String
+  description   String            @db.VarChar(280) // short tagline
+  about         String            @db.Text // markdown "about this publication"
+  category      String
+  coverImageUrl String?
+  coverPos      String? // JSON {x,y,z}: cover focal point + zoom (src/lib/cover.ts)
+  logoUrl       String?
+  status        PublicationStatus @default(ACTIVE)
+  // Monetization toggles (creator's choice). All off + free posts = a free publication.
+  subscriptionsEnabled Boolean @default(false)
+  passesEnabled        Boolean @default(false)
+  perPostEnabled       Boolean @default(false)
+  // Creator-configured Discord webhook: new published posts are announced there
+  // (the audience lives in Discord; this is the publication's delivery channel).
+  discordWebhookUrl String?
+  // Creator's choice: restrict commenting to readers with a paid entitlement
+  // (subscription, pass, or unlock) and the team.
+  paidCommentsOnly Boolean @default(false)
+  // Creator-pinned post, shown first on the public page. (featuredAt on Post is
+  // the ADMIN's home-page spotlight; this is the owner's own pick.)
+  pinnedPostId String?
+  // Denormalized counters for cheap reads.
+  subscriberCount Int      @default(0) // active paid subscriptions
+  followerCount   Int      @default(0) // free follows
+  postCount       Int      @default(0) // published posts
+  featured        Boolean  @default(false)
+  aiFlaggedAt     DateTime? // admin "AI slop" moderation flag (null = not flagged); cascades to all posts
+  // Admin moderation metadata, set when status is moved to SUSPENDED/BANNED and
+  // cleared on restore. The `status` column is the source of truth for visibility;
+  // these just record who/why for the audit trail and the owner-facing banner.
+  moderatedById    String?
+  moderationReason String?   @db.VarChar(500)
+  moderatedAt      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  owner         User                @relation("PublicationOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  posts         Post[]
+  tiers         SubscriptionTier[]
+  passOptions   PassOption[]
+  subscriptions Subscription[]
+  passes        Pass[]
+  follows       Follow[]
+  payouts       PublicationPayout[]
+  members       PublicationMember[]
+
+  @@index([status])
+  @@index([ownerId])
+  @@index([category])
+  @@index([featured])
+  @@index([status, subscriberCount])
+}
+
+enum PublicationStatus {
+  DRAFT
+  PENDING_REVIEW
+  ACTIVE
+  PAUSED
+  SUSPENDED // admin moderation: reversible takedown (hidden from the public)
+  BANNED // admin moderation: permanent takedown (hidden from the public)
+  ARCHIVED
+}
+
+// A collaborator on a publication (beyond the founding owner, who stays Publication.ownerId).
+// CO_OWNER = full powers (except removing/demoting the founder or deleting/transferring).
+// AUTHOR   = writes posts (approval-gated), edits only their own. Every member can be assigned
+// a revenueSharePct (a flat % of ALL the publication's net income); the founder keeps the
+// residual (100 - Σ active member %). See src/lib/permissions.ts + src/lib/revenue-split.ts.
+model PublicationMember {
+  id              String          @id @default(cuid())
+  publicationId   String
+  userId          String
+  role            PublicationRole @default(AUTHOR)
+  revenueSharePct Decimal         @default(0) @db.Decimal(5, 2) // 0..100; flat share of net income
+  status          MemberStatus    @default(INVITED)
+  invitedById     String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  publication Publication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  user        User        @relation("PublicationMembership", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy   User?       @relation("PublicationMemberInviter", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@unique([publicationId, userId])
+  @@index([userId, status])
+  @@index([publicationId, status])
+}
+
+enum PublicationRole {
+  OWNER
+  CO_OWNER
+  AUTHOR
+}
+
+enum MemberStatus {
+  INVITED
+  ACTIVE
+  REMOVED
+}
+
+// A named recurring subscription tier (Substack-style). Multiple per publication.
+model SubscriptionTier {
+  id            String   @id @default(cuid())
+  publicationId String
+  name          String
+  description   String   @db.Text
+  monthlyPrice  Decimal? @db.Decimal(18, 2) // null = no monthly option
+  weeklyPrice   Decimal? @db.Decimal(18, 2) // null = no weekly option
+  benefits      String?  @db.Text
+  level         Int      @default(0) // higher = more access; gates TIER posts (post.minTierLevel)
+  active        Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  publication   Publication    @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  subscriptions Subscription[]
+
+  @@index([publicationId])
+}
+
+// A prepaid (non-renewing) access window option a creator offers.
+model PassOption {
+  id            String   @id @default(cuid())
+  publicationId String
+  name          String
+  durationDays  Int
+  price         Decimal  @db.Decimal(18, 2)
+  active        Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  publication Publication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  passes      Pass[]
+
+  @@index([publicationId])
+}
+
+model Post {
+  id            String         @id @default(cuid())
+  publicationId String
+  authorId      String
+  slug          String
+  title         String
+  subtitle      String?        @db.VarChar(300)
+  body          String         @db.Text // markdown
+  coverImageUrl String?
+  coverPos      String? // cover framing as compact JSON {x,y,z}; see src/lib/cover.ts
+  visibility    PostVisibility @default(FREE)
+  minTierLevel  Int? // for visibility=TIER: minimum tier.level required
+  unlockPrice   Decimal?       @db.Decimal(18, 2) // per-post sale price (only when publication.perPostEnabled)
+  freeAfter     DateTime? // timed early access: once now >= freeAfter, a paid post is free for everyone
+  scheduledFor  DateTime? // for SCHEDULED posts: when the worker auto-publishes
+  tags          String[]  @default([]) // free-form topics, for within-publication discovery
+  status        PostStatus     @default(DRAFT)
+  publishedAt   DateTime?
+  likeCount     Int            @default(0)
+  dislikeCount  Int            @default(0)
+  commentCount  Int            @default(0)
+  viewCount     Int            @default(0)
+  awardCount    Int            @default(0) // count of live (non-removed) awards
+  awardNetTotal Decimal        @default(0) @db.Decimal(18, 2) // sum of net credited to the author
+  aiFlaggedAt   DateTime? // admin "AI slop" moderation flag (null = not flagged)
+  featuredAt    DateTime? // admin home-page spotlight pick (null = not featured); newest featured floats to the hero
+  // Admin per-post moderation. NONE = visible. SUSPENDED/BANNED hide the post from
+  // every public surface (independent of its publish lifecycle `status`); the team
+  // + admins still see it with a banner. A suspended/banned PUBLICATION or AUTHOR
+  // hides the post too, but that's derived at read time (see src/lib/moderation.ts).
+  moderation       ModerationStatus @default(NONE)
+  moderatedAt      DateTime?
+  moderatedById    String?
+  moderationReason String?          @db.VarChar(500)
+  // Set ONLY by content edits (the editor's stale-write guard compares this).
+  // updatedAt can't serve: @updatedAt is bumped by view/like/comment counters.
+  revisedAt     DateTime       @default(now())
+  // Secret draft-preview token: anyone with the link reads the unpublished post
+  // (no revenue-share team invite needed). Rotated or cleared by the author.
+  previewToken  String?        @unique
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  publication Publication   @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  author      User          @relation("PostAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  unlocks       PostUnlock[]
+  comments      PostComment[]
+  likes         PostLike[]
+  bookmarks     Bookmark[]
+  revenueShares PostRevenueShare[]
+  views         PostView[]
+  dailyViews    PostViewDaily[]
+  media         PostMedia[]
+  awards        PostAward[]
+  polls         Poll[]
+
+  @@unique([publicationId, slug])
+  @@index([publicationId, status, publishedAt])
+  @@index([status, publishedAt])
+  @@index([moderation])
+}
+
+// Per-post revenue-share OVERRIDE for a post's direct unlock sales (Phase C). When a
+// post has rows here, they replace the publication's standing split for POST_UNLOCK
+// charges of THIS post only; the founder still takes the residual. No rows = standing split.
+model PostRevenueShare {
+  id     String  @id @default(cuid())
+  postId String
+  userId String
+  pct    Decimal @db.Decimal(5, 2) // 0..100 share of this post's direct unlock net
+  post   Post    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user   User    @relation("PostRevenueShare", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, userId])
+  @@index([postId])
+}
+
+enum PostVisibility {
+  FREE // anyone can read
+  PAID // any active subscriber / pass holder / unlocker
+  TIER // requires a subscription whose tier.level >= minTierLevel
+}
+
+enum PostStatus {
+  DRAFT
+  PENDING_REVIEW // author submitted; awaiting an owner/co-owner's approval
+  SCHEDULED // set to publish at scheduledFor; the worker flips it to PUBLISHED
+  PUBLISHED
+}
+
+// --- Entitlements (what a reader holds) ---
+
+// Recurring subscription. Renewed by the worker from the subscriber's wallet
+// (src/lib/billing.ts). One per (publication, subscriber); the tier can change.
+model Subscription {
+  id                 String      @id @default(cuid())
+  publicationId      String
+  subscriberId       String
+  tierId             String
+  interval           SubInterval
+  priceAmount        Decimal     @db.Decimal(18, 2) // locked price for the current interval
+  status             SubStatus   @default(ACTIVE)
+  autoRenew          Boolean     @default(true)
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  failedAttempts     Int         @default(0)
+  lastChargeAt       DateTime?
+  canceledAt         DateTime?
+  // A scheduled plan change (downgrade / interval switch), applied by the worker at
+  // the next renewal. Plain columns (no relation): billing re-validates the tier.
+  pendingTierId      String?
+  pendingInterval    SubInterval?
+  pendingPriceAmount Decimal?    @db.Decimal(18, 2)
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  publication Publication          @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  subscriber  User                 @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+  tier        SubscriptionTier     @relation(fields: [tierId], references: [id])
+  charges     SubscriptionCharge[]
+
+  @@unique([publicationId, subscriberId])
+  @@index([status, currentPeriodEnd])
+  @@index([subscriberId])
+}
+
+enum SubInterval {
+  MONTHLY
+  WEEKLY
+}
+
+enum SubStatus {
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  EXPIRED
+}
+
+// One billing event for a subscription (initial charge or renewal).
+model SubscriptionCharge {
+  id             String       @id @default(cuid())
+  subscriptionId String
+  gross          Decimal      @db.Decimal(18, 2)
+  fee            Decimal      @db.Decimal(18, 2)
+  net            Decimal      @db.Decimal(18, 2)
+  periodStart    DateTime
+  periodEnd      DateTime
+  status         ChargeStatus @default(PAID)
+  ledgerTxnId    String?      @unique
+  error          String?
+  // Admin discretionary refund (Terms): this one charge was reversed (the
+  // subscription itself is untouched; cancel/expiry are separate).
+  refundedAt        DateTime?
+  refundLedgerTxnId String?
+  createdAt      DateTime     @default(now())
+
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@index([subscriptionId])
+}
+
+enum ChargeStatus {
+  PAID
+  FAILED
+}
+
+// A prepaid access window. No renewal; access ends at expiresAt.
+model Pass {
+  id            String   @id @default(cuid())
+  publicationId String
+  holderId      String
+  passOptionId  String?
+  amountPaid    Decimal  @db.Decimal(18, 2)
+  fee           Decimal  @db.Decimal(18, 2)
+  net           Decimal  @db.Decimal(18, 2)
+  startedAt     DateTime @default(now())
+  expiresAt     DateTime
+  ledgerTxnId   String?  @unique
+  // Admin discretionary refund (Terms): when set, this purchase was reversed.
+  refundedAt        DateTime?
+  refundLedgerTxnId String?
+  // The worker's at-most-once marker for the pass-expired notification.
+  lapseNotifiedAt DateTime?
+  createdAt     DateTime @default(now())
+
+  publication Publication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  holder      User        @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  passOption  PassOption? @relation(fields: [passOptionId], references: [id])
+
+  @@index([holderId])
+  @@index([publicationId, expiresAt])
+  @@index([lapseNotifiedAt, expiresAt])
+}
+
+// A permanent single-post purchase.
+model PostUnlock {
+  id          String   @id @default(cuid())
+  postId      String
+  userId      String
+  amountPaid  Decimal  @db.Decimal(18, 2)
+  fee         Decimal  @db.Decimal(18, 2)
+  net         Decimal  @db.Decimal(18, 2)
+  ledgerTxnId String?  @unique
+  // Admin discretionary refund (Terms): set when refunded WITHOUT revoking access
+  // (a refund that revokes deletes the row instead; the audit log keeps the trail).
+  refundedAt        DateTime?
+  refundLedgerTxnId String?
+  createdAt   DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, userId])
+  @@index([userId])
+}
+
+// Free follow (feed membership). A paid subscriber is implicitly a follower.
+model Follow {
+  id            String   @id @default(cuid())
+  publicationId String
+  userId        String
+  createdAt     DateTime @default(now())
+
+  publication Publication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([publicationId, userId])
+  @@index([userId])
+}
+
+// --- Engagement ---
+
+model PostComment {
+  id        String   @id @default(cuid())
+  postId    String
+  authorId  String
+  body      String   @db.VarChar(2000) // may be "" when the comment is media-only
+  parentId  String? // 1-level threading
+  createdAt DateTime @default(now())
+
+  post    Post          @relation(fields: [postId], references: [id], onDelete: Cascade)
+  author  User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  parent  PostComment?  @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies PostComment[] @relation("CommentReplies")
+  media   CommentMedia[]
+
+  @@index([postId])
+}
+
+// An image or video a user attached to a comment. One row per attachment so each
+// is independently moderatable (admin "Comment media" surface). A moderator
+// soft-removes by setting removedAt (the file is also unlinked from disk); the
+// public read model only ever loads removedAt = null rows.
+model CommentMedia {
+  id          String    @id @default(cuid())
+  commentId   String
+  url         String // durable /uploads/<name>
+  type        String // MIME, e.g. image/png, video/mp4
+  kind        MediaKind // derived from the MIME, for cheap filtering + rendering
+  bytes       Int       @default(0)
+  removedAt   DateTime? // moderator soft-removal (hidden from public + the default admin feed)
+  removedById String?
+  createdAt   DateTime  @default(now())
+
+  comment PostComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+
+  @@index([commentId])
+  @@index([removedAt, createdAt])
+  @@index([kind, createdAt])
+}
+
+// Inline media referenced from a post body (![](url) markdown). Tracked rows are
+// reconciled from the body on every save (see src/lib/post-media.ts): a new
+// reference creates a row, removing it from the body deletes the row + file. A
+// moderator soft-removes via removedAt; the renderer then shows a placeholder in
+// place of the inline media without altering the author's text.
+model PostMedia {
+  id          String    @id @default(cuid())
+  postId      String
+  url         String // durable /uploads/<name>
+  type        String // MIME, e.g. image/png, video/mp4
+  kind        MediaKind // derived from the MIME, for cheap filtering + rendering
+  bytes       Int       @default(0)
+  removedAt   DateTime? // moderator soft-removal (placeholder shown; hidden from the default admin feed)
+  removedById String?
+  createdAt   DateTime  @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, url])
+  @@index([postId])
+  @@index([removedAt, createdAt])
+  @@index([kind, createdAt])
+}
+
+enum MediaKind {
+  IMAGE
+  VIDEO
+}
+
+// --- Polls (author-created, attached to a post) ---
+
+// Who can see the aggregate result bars.
+enum PollResultsVisibility {
+  PUBLIC // anyone sees results anytime
+  AFTER_VOTE // results show once the viewer has voted
+  AFTER_CLOSE // results show once closesAt has passed
+  HIDDEN // only the post author and site admins see results
+}
+
+// Who can see WHICH option each individual voter chose. Voting always requires a
+// signed-in user; this only controls how far that identity is exposed. ADMIN_ONLY
+// is the "anonymous" case: nobody but a site admin can tie a vote to a person.
+enum PollVoterVisibility {
+  ADMIN_ONLY
+  AUTHOR // the post author + site admins
+  PUBLIC // anyone
+}
+
+model Poll {
+  id                String                @id @default(cuid())
+  postId            String
+  question          String                @db.VarChar(300)
+  allowMultiple     Boolean               @default(false) // multi-select vs single choice
+  resultsVisibility PollResultsVisibility @default(AFTER_VOTE)
+  voterVisibility   PollVoterVisibility   @default(ADMIN_ONLY)
+  closesAt          DateTime? // optional; once passed, voting stops (required for AFTER_CLOSE)
+  sortOrder         Int                   @default(0) // position among the post's polls; drives the [[poll:N]] token
+  voteCount         Int                   @default(0) // distinct voters (denormalized)
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  post    Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  options PollOption[]
+  votes   PollVote[]
+
+  @@index([postId, sortOrder])
+}
+
+model PollOption {
+  id        String @id @default(cuid())
+  pollId    String
+  label     String @db.VarChar(200)
+  sortOrder Int    @default(0)
+  voteCount Int    @default(0) // votes for this option (denormalized)
+
+  poll  Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  votes PollVote[]
+
+  @@index([pollId, sortOrder])
+}
+
+model PollVote {
+  id        String   @id @default(cuid())
+  pollId    String
+  optionId  String
+  voterId   String
+  createdAt DateTime @default(now())
+
+  poll   Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  option PollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  voter  User       @relation("PollVoter", fields: [voterId], references: [id], onDelete: Cascade)
+
+  @@unique([optionId, voterId]) // dedup: one vote per option per voter
+  @@index([pollId, voterId])
+  @@index([optionId])
+}
+
+// A reader's single reaction to a post. `value` carries the sign: 1 = like (public
+// count), -1 = dislike (count shown only to the post's creator + admins). The
+// @@unique keeps it to one reaction per user per post - switching like<->dislike is
+// an in-place update, so Post.likeCount / Post.dislikeCount stay mutually exclusive.
+model PostLike {
+  id        String   @id @default(cuid())
+  postId    String
+  userId    String
+  value     Int      @default(1) // 1 = like, -1 = dislike
+  createdAt DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, userId])
+  @@index([postId])
+  @@index([userId, createdAt])
+}
+
+// A paid award (tip) a reader puts on a post. The net is credited to the post's
+// author escrow; the money path mirrors PostUnlock (src/lib/purchases.ts). Unlike a
+// like or an unlock there is no @@unique: a reader may award the same post many
+// times. `awardKey` joins back to the code catalog (src/lib/awards/catalog.ts), or
+// is "custom" for a free-amount tip. `amountPaid` is stored so a later catalog
+// price change never rewrites history. Soft moderation mirrors PostUnlock.refundedAt
+// and the CommentMedia removedAt pattern: a removed award hides from public read
+// models, and the ledger posting is never deleted.
+model PostAward {
+  id          String   @id @default(cuid())
+  postId      String
+  userId      String // the reader who sent it (the tipper)
+  authorId    String // Post.authorId at send time (who was credited)
+  awardKey    String // catalog codepoint key, or "custom"
+  amountPaid  Decimal  @db.Decimal(18, 2) // gross: leaves the reader's wallet
+  fee         Decimal  @db.Decimal(18, 2) // platform fee (currently 0)
+  net         Decimal  @db.Decimal(18, 2) // credited to the author's escrow
+  message     String?  @db.VarChar(280) // optional reader note, moderatable
+  isPrivate   Boolean  @default(false) // hide the sender's name from the public (author + admins still see)
+  ledgerTxnId String?  @unique
+  removedAt         DateTime? // moderator soft-removal (hidden from public read models)
+  removedById       String?
+  refundedAt        DateTime?
+  refundLedgerTxnId String?
+  createdAt   DateTime @default(now())
+
+  post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user   User @relation("AwardSender", fields: [userId], references: [id], onDelete: Cascade)
+  author User @relation("AwardAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([postId, removedAt]) // public read: live awards on a post
+  @@index([userId])
+  @@index([authorId])
+  @@index([removedAt, createdAt]) // admin moderation feed
+}
+
+// A reader's saved post (the library's Saved section + the post page's save button).
+model Bookmark {
+  id        String   @id @default(cuid())
+  postId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, userId])
+  @@index([userId, createdAt])
+}
+
+// --- Money-out: creator payout of a publication's escrow ---
+
+model PublicationPayout {
+  id             String           @id @default(cuid())
+  publicationId  String
+  requestedById  String
+  amount         Decimal          @db.Decimal(18, 2)
+  toUuid         String
+  toName         String?
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  dcapiTxnId     BigInt?
+  ledgerTxnId    String?          @unique
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  publication Publication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  requestedBy User        @relation("PayoutRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+
+  @@index([publicationId])
+  @@index([status])
+}
+
+// --- Audit ---
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorType  String // SYSTEM | USER | ADMIN
+  actorId    String?
+  action     String
+  targetType String?
+  targetId   String?
+  data       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([action])
+  @@index([actorId])
+  @@index([createdAt])
+}
+
+// --- Notifications (in-app; there is no email/SMTP) ---
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String // recipient
+  type      NotificationType
+  title     String
+  body      String?          @db.Text
+  href      String? // in-app link to the relevant page
+  read      Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read])
+  @@index([userId, createdAt])
+}
+
+enum NotificationType {
+  NEW_POST
+  NEW_SUBSCRIBER
+  NEW_COMMENT
+  COMMENT_REPLY
+  INVITE_ACCEPTED
+  PAYOUT_SENT
+  SUBSCRIPTION_PAST_DUE
+  SUBSCRIPTION_EXPIRED
+  TEAM_INVITE
+  POST_SUBMITTED
+  POST_REJECTED
+  NEW_SALE
+  NEW_AWARD
+  REPORT_FILED
+  PASS_EXPIRED
+  PUBLICATION_STATUS // the publication was paused / archived / resumed
+  MODERATION_ACTION // an admin suspended / banned / restored this post or publication
+}
+
+// A distinct (logged-in) reader of a post, so "readers" can be told from raw view refreshes.
+model PostView {
+  id        String   @id @default(cuid())
+  postId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, userId])
+  @@index([postId])
+  @@index([userId, createdAt]) // the library's reading history reads newest-first by user
+}
+
+// Per-day view bucket: one row per (post, UTC day), incremented on every COUNTED
+// view - the SAME condition that bumps Post.viewCount (anonymous + logged-in,
+// rate-limited 1/IP/hour). This is the time dimension viewCount lacks: it's a
+// lifetime counter, so "views in the last N days" / views-per-day charts are
+// unanswerable from it alone. Aggregates only (no per-view rows), so it stays
+// tiny and rolls up cheaply to publication- and platform-level series. The
+// composite PK makes Prisma's upsert compile to an atomic INSERT ... ON CONFLICT
+// DO UPDATE, so concurrent first-views of a day can't lose an increment.
+model PostViewDaily {
+  postId String
+  day    DateTime @db.Date // UTC midnight; daily granularity
+  count  Int      @default(0)
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([postId, day])
+  @@index([day]) // platform-wide daily rollups across all posts
+}

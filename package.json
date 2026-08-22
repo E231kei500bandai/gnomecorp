@@ -1,0 +1,13 @@
+{
+  "name": "gnomecorp",
+  "version": "0.0.0",
+  "private": true,
+  "description": "GnomeCorp estate monorepo - apps (stack, fundme, pay) + shared packages (money, dcapi-client, payments-core)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  }
+}

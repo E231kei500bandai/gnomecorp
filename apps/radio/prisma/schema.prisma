@@ -1,0 +1,653 @@
+// GnomeRadio - Prisma schema.
+//
+// The station is a LINEAR broadcast: one compiled log, one shared wall clock, every
+// listener hearing the same second of the same item. There is no per-listener
+// playlist anywhere in this schema, and adding one would quietly destroy the format.
+//
+// Two invariants are load-bearing and are commented at their fields:
+//   1. LogItem.seq is a pure function of (hourKey, ordinal), never a counter, so
+//      recompiling an hour with a different item count cannot collide or renumber
+//      anything downstream.
+//   2. Separation reads max(Track.lastAiredAt, Track.lastScheduledAt). A compiler
+//      filling a six hour horizon that only knows "last aired" will happily schedule
+//      a track at 14:25 that is already sitting in the log for 14:10.
+//
+// Radio has NO custody, no firm account and no Treasury token. Nothing here is a
+// money table, which is why radio stays out of the reconcile-drift acceptance gate.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// --- Auth.js (NextAuth v5) login principal ---
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  discordId     String?   @unique
+  mcUuid        String?   @unique
+  mcName        String?
+  role          Role      @default(USER)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts Account[]
+  sessions Session[]
+  artist   Artist?
+
+  @@index([role])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+enum Role {
+  USER
+  PRODUCER
+  ADMIN
+  SUPER_ADMIN
+}
+
+// --- Station ---
+
+model Station {
+  id   String @id @default(cuid())
+  slug String @unique
+  name String
+
+  /// One declared broadcast timezone. Pick a non-DST zone: a 23 hour day and a 25
+  /// hour day put the grid, the compiler's hour boundary and daypart evaluation into
+  /// disagreement at exactly the moment nobody is watching.
+  timezone String @default("UTC")
+
+  status String @default("ACTIVE") // ACTIVE | OFF
+
+  /// Bumped by any pull or by a republished hour. A client whose held epoch differs
+  /// discards its manifest and refetches within one poll.
+  epoch Int @default(1)
+
+  /// Anchor for the evergreen fallback loop, which is a pure function of wall clock
+  /// and therefore keeps playing with the app entirely down.
+  evergreenEpochMs BigInt @default(0)
+
+  logHorizonHours Int   @default(6)
+  talkoverChance  Float @default(0.3)
+
+  /// Past this many days with no fresh talk asset, the compiler drops talkover to
+  /// zero. An unattended station should get quieter, not more repetitive.
+  talkStalenessDays Int @default(30)
+
+  artistSepMinutes Int @default(60)
+  titleSepMinutes  Int @default(240)
+
+  lufsTarget   Float @default(-16)
+  truePeakDbtp Float @default(-1.5)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tracks     Track[]
+  clocks     Clock[]
+  grid       GridSlot[]
+  categories Category[]
+  rules      Rule[]
+  logItems   LogItem[]
+  spins      Spin[]
+  samples    ListenerSample[]
+}
+
+// --- Artists ---
+
+model Artist {
+  id     String  @id @default(cuid())
+  userId String? @unique
+
+  /// One artist row per Minecraft UUID, enforced here. A credit alias must not be
+  /// able to defeat per-artist separation.
+  mcUuid String? @unique
+
+  creditName String
+  bio        String?
+  links      String[] @default([])
+  status     String   @default("ACTIVE") // ACTIVE | BANNED | LEFT
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+  tracks Track[]
+
+  @@index([status])
+}
+
+// --- The cart wall ---
+
+enum AssetKind {
+  MUSIC
+  IDENT
+  SWEEPER
+  LINER
+  JINGLE
+  BED
+  STINGER
+  DROP
+  PROMO
+  SPOT
+  SKIT
+  DJ_SOLO
+  SONG_INTRO
+  GENERAL_CHATTER
+  TIME_OF_DAY
+  LINK_TO_BREAK
+  LINK_TO_NEWS
+  NEWS
+  MARKET_WRAP
+  EVERGREEN
+  FILLER
+  CALIBRATION
+}
+
+enum TrackState {
+  DRAFT
+  UPLOADING
+  UPLOADED
+  SCANNING
+  PENDING_REVIEW
+  IN_REVIEW
+  CHANGES_REQUESTED
+  REJECTED
+  APPROVED
+  READY
+  IN_ROTATION
+  RESTING
+  RIGHTS_HOLD
+  PULLED
+  RETIRED
+  WITHDRAWN
+}
+
+enum EndType {
+  COLD
+  FADE
+  SEGUE
+}
+
+model Track {
+  id        String     @id @default(cuid())
+  stationId String
+  artistId  String?
+  kind      AssetKind
+  state     TrackState @default(DRAFT)
+
+  title           String
+  onAirCreditName String  @default("")
+  notes           String?
+
+  // --- storage, content addressed ---
+  /// Lossless or verbatim original. NEVER served to a listener. Keeping it is what
+  /// makes the loudness target a config value rather than a re-upload campaign.
+  masterKey String?
+  /// What a listener actually plays. Loudness gain is baked in, because a browser
+  /// audio element cannot apply a stored gain.
+  airOpusKey String?
+  /// Safari fallback. Ogg Opus is still listed partial on desktop Safari.
+  airAacKey String?
+  peaksKey  String?
+
+  /// Air keys are suffixed with this, so re-rendering the catalogue at a new loudness
+  /// target writes new objects and flips a column with no window where a track has no
+  /// playable asset.
+  transcodeVersion Int @default(1)
+
+  sourceContainer String?
+  sourceCodec     String?
+  sha256          String?
+  bytes           Int?
+
+  // --- timing, all measured from the RENDERED file, never typed by a human ---
+  durationMs Int?
+  cueInMs    Int  @default(0)
+  cueOutMs   Int?
+  /// The post: where a talkover has to be finished. 0 means a cold intro and no
+  /// talkover is possible. In the GTA corpus 32 of 138 songs are cold, so this is a
+  /// normal case the scheduler respects rather than an error.
+  introMs Int  @default(0)
+  outroMs Int?
+  /// Null and 0 mean different things. Null means the next element starts at cueOut.
+  segueStartMs Int?
+  endType      EndType @default(FADE)
+  coldIntro    Boolean @default(false)
+  /// Unset means the markers are detector output, therefore approximate.
+  markersVerifiedAt DateTime?
+
+  // --- loudness, measured at render ---
+  lufsIntegrated     Float?
+  truePeakDb         Float?
+  lra                Float?
+  playoutGainDb      Float?
+  playoutGainClamped Boolean @default(false)
+  /// False when loudnorm silently fell back to dynamic mode. That is a quality event
+  /// worth a reviewer's eyes, because the fallback can land far off target.
+  loudnormLinearHeld Boolean @default(true)
+  clipped            Boolean @default(false)
+  qcNote             String?
+  renderToolVersion  String?
+
+  // --- programming ---
+  category String?
+  poolTag  String?
+  energy   Int?
+  mood     String[] @default([])
+  era      String?
+  /// Normalized so the scheduler never has to guess that "DJ Gnome" and "dj_gnome"
+  /// are the same person.
+  separationArtistKey String @default("")
+  separationTitleKey  String @default("")
+  daypartStart        Int?
+  daypartEnd          Int?
+  /// SONG_INTRO points at the track it fronts.
+  pairedTrackId String?
+  requestable   Boolean   @default(false)
+  restUntil     DateTime?
+  weight        Int       @default(100)
+
+  // --- compliance ---
+  /// Picked at authoring time so a complaint resolves to a query rather than a
+  /// memory exercise.
+  namedPlayerUuids String[] @default([])
+  isSatirical      Boolean  @default(false)
+
+  // --- lifecycle ---
+  playCount       Int       @default(0)
+  lastAiredAt     DateTime?
+  /// Written by the compiler. Separation reads max() of this and lastAiredAt.
+  lastScheduledAt DateTime?
+  pulledAt        DateTime?
+  pulledBy        String?
+  pulledReason    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  station     Station      @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  artist      Artist?      @relation(fields: [artistId], references: [id], onDelete: SetNull)
+  submissions Submission[]
+  audioJobs   AudioJob[]
+  claims      Claim[]
+  logItems    LogItem[]    @relation("LogItemAsset")
+  talkovers   LogItem[]    @relation("LogItemTalkover")
+  spins       Spin[]
+
+  @@index([stationId, state, kind])
+  @@index([stationId, category, lastScheduledAt])
+  @@index([stationId, category, lastAiredAt])
+  @@index([stationId, poolTag, lastScheduledAt])
+  @@index([pairedTrackId])
+}
+
+/// Immutable and append-only under a Track. A resubmission after a bounce writes a
+/// new row rather than editing the old one, so what the artist warranted at the time
+/// stays readable afterwards.
+model Submission {
+  id      String @id @default(cuid())
+  trackId String
+
+  uploadKey String
+  answers   Json
+  warranted Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  track Track @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([trackId])
+}
+
+// --- Programming model ---
+
+model Category {
+  id        String @id @default(cuid())
+  stationId String
+  code      String
+  name      String
+
+  /// Category SIZE is the rotation speed control, so the admin screen shows computed
+  /// turnover in hours, which is the number an operator actually tunes.
+  targetTurnoverHours Int?
+  /// The last N picks in a category are ineligible.
+  historyDepth Int  @default(8)
+  daypartStart Int?
+  daypartEnd   Int?
+  sortOrder    Int  @default(0)
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+
+  @@unique([stationId, code])
+}
+
+enum RuleKind {
+  ARTIST_SEPARATION
+  TITLE_SEPARATION
+  CATEGORY_REST
+  ENERGY_STEP
+  MOOD_SEPARATION
+  ERA_SEPARATION
+  DAYPART_RESTRICT
+  TALK_SEPARATION
+}
+
+model Rule {
+  id        String   @id @default(cuid())
+  stationId String
+  kind      RuleKind
+  value     Int
+
+  scopeCategory String?
+  /// An unbreakable rule that cannot be satisfied leaves a hole with a reason rather
+  /// than silently picking at random. The hole is the operator's only signal that the
+  /// category sizes are wrong.
+  breakable Boolean @default(true)
+  enabled   Boolean @default(true)
+  sortOrder Int     @default(0)
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+
+  @@index([stationId, enabled])
+}
+
+enum SourceType {
+  CATEGORY
+  ASSET
+  POOL
+  BREAK
+}
+
+model Clock {
+  id        String  @id @default(cuid())
+  stationId String
+  name      String
+  notes     String?
+  active    Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  station   Station              @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  positions ClockPosition[]
+  gridSlots GridSlot[]
+
+  @@unique([stationId, name])
+}
+
+model ClockPosition {
+  id      String @id @default(cuid())
+  clockId String
+  ordinal Int
+
+  sourceType SourceType
+  kind       AssetKind?
+  category   String?
+  poolTag    String?
+  trackId    String?
+
+  allowTalkover Boolean @default(false)
+
+  /// BREAK only: how many spots and how long each is.
+  avails      Int?
+  unitSeconds Int?
+
+  /// Pin this position to a minute past the hour (a news bulletin at :00).
+  hardTimeMinute Int?
+
+  clock Clock @relation(fields: [clockId], references: [id], onDelete: Cascade)
+
+  @@unique([clockId, ordinal])
+}
+
+model GridSlot {
+  id        String @id @default(cuid())
+  stationId String
+  /// 0 = Sunday, evaluated in the station timezone.
+  dow     Int
+  hour    Int
+  clockId String
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  clock   Clock   @relation(fields: [clockId], references: [id], onDelete: Cascade)
+
+  @@unique([stationId, dow, hour])
+}
+
+// --- The compiled log: the artifact clients actually play ---
+
+model LogItem {
+  id        String @id @default(cuid())
+  stationId String
+
+  /// UTC hour key, "2026-08-03T14".
+  hourKey String
+  /// A pure function of (hourKey, ordinal). NOT a counter. Recompiling an hour with a
+  /// different item count must not collide or renumber downstream references.
+  seq     BigInt
+  ordinal Int
+
+  startAt    DateTime
+  durationMs Int
+  kind       AssetKind
+
+  /// Null means an unscheduled hole or a spot resolved per listener at play time.
+  trackId String?
+
+  talkoverTrackId String?
+  talkoverStartMs Int?
+  duckToPct       Int?
+
+  clockPositionId String?
+  spotUnitSeconds Int?
+  spotOrdinalInPod Int?
+
+  unscheduledReason String?
+  /// Hand-placed. The compiler must not move it.
+  pinned Boolean @default(false)
+
+  version          Int  @default(1)
+  publishedVersion Int?
+
+  droppedAt     DateTime?
+  droppedReason String?
+
+  createdAt DateTime @default(now())
+
+  station  Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  track    Track?  @relation("LogItemAsset", fields: [trackId], references: [id], onDelete: SetNull)
+  talkover Track?  @relation("LogItemTalkover", fields: [talkoverTrackId], references: [id], onDelete: SetNull)
+
+  @@unique([stationId, seq])
+  @@index([stationId, startAt])
+  @@index([stationId, hourKey, ordinal])
+  @@index([stationId, version, publishedVersion])
+}
+
+/// Written only by playout, for what ACTUALLY aired. This is the table an airplay
+/// claim is adjudicated against, so nothing else may write it.
+model Spin {
+  id        String    @id @default(cuid())
+  stationId String
+  seq       BigInt
+  trackId   String?
+  kind      AssetKind
+
+  airedAt          DateTime
+  durationPlayedMs Int
+  source           String   @default("ROTATION") // ROTATION | REQUEST | MAIL | FALLBACK
+  listeners        Int      @default(0)
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  track   Track?  @relation(fields: [trackId], references: [id], onDelete: SetNull)
+
+  @@unique([stationId, seq])
+  @@index([stationId, airedAt])
+  @@index([trackId, airedAt])
+}
+
+model ListenerSample {
+  id        String   @id @default(cuid())
+  stationId String
+  at        DateTime
+  web       Int      @default(0)
+  relay     Int      @default(0)
+
+  station Station @relation(fields: [stationId], references: [id], onDelete: Cascade)
+
+  @@index([stationId, at])
+}
+
+// --- Ingest jobs ---
+
+enum JobKind {
+  RENDER
+  RERENDER
+  MAIL_RENDER
+  SPOT_RENDER
+}
+
+enum JobState {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+  QUARANTINED
+}
+
+model AudioJob {
+  id      String   @id @default(cuid())
+  kind    JobKind  @default(RENDER)
+  state   JobState @default(QUEUED)
+  trackId String?
+
+  sourceKey String?
+  spec      Json?
+
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime?
+  lockedAt      DateTime?
+  lockedBy      String?
+  /// A deterministic failure goes straight to FAILED with an artist-visible reason
+  /// and zero retries, because retrying fails identically forever. Only transient
+  /// failures back off and land in QUARANTINED for replay.
+  error       String?
+  deterministic Boolean @default(false)
+
+  createdAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  track Track? @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([state, nextAttemptAt])
+  @@index([trackId])
+}
+
+// --- Listener participation ---
+
+/// A rights complaint. Filing one puts the track on hold BEFORE a human reads it,
+/// because the window between a claim arriving and someone seeing it is exactly when
+/// the station is exposed.
+model Claim {
+  id      String @id @default(cuid())
+  trackId String
+
+  complainantUserId String?
+  complainantName   String
+  basis             String
+  assertion         String
+
+  heldAt          DateTime  @default(now())
+  counterNoticeBy DateTime
+  decidedAt       DateTime?
+  decision        String?
+  decidedBy       String?
+
+  track Track @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([trackId])
+  @@index([decidedAt])
+}
+
+// --- Operations ---
+
+/// Kill switches and the clearance version counter. Reads of a kill switch fail OPEN
+/// so a broken settings table cannot take the station off air. The clearance read is
+/// the deliberate exception and fails CLOSED; see src/lib/radio/clearance.ts.
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}
+
+model JobRun {
+  id         String    @id @default(cuid())
+  job        String
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  ok         Boolean?
+  detail     String?
+  ms         Int?
+
+  @@index([job, startedAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actorName String?
+  action    String
+  detail    String?
+  createdAt DateTime @default(now())
+
+  @@index([action, createdAt])
+  @@index([actorId, createdAt])
+}

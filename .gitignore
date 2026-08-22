@@ -1,0 +1,20 @@
+# dependencies
+node_modules/
+
+# builds / generated
+.next/
+dist/
+*.tsbuildinfo
+
+# env
+.env
+.env.local
+.env.*.local
+
+# misc
+.DS_Store
+*.log
+
+# analysis output stays out of the repo (use the session scratchpad)
+scratch/
+*-dump.txt

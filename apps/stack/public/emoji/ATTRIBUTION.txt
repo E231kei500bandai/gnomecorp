@@ -1,0 +1,13 @@
+Emoji graphics in this folder are from Twemoji.
+
+  Source:  https://github.com/jdecked/twemoji (v15.1.0, the maintained fork)
+  Artwork: Copyright 2020 Twitter, Inc and other contributors
+  License: CC-BY 4.0  https://creativecommons.org/licenses/by/4.0/
+
+Each file is named after the emoji's Unicode code point(s) (lowercase hex,
+hyphen-joined, with the U+FE0F variation selector stripped for non-ZWJ
+sequences) and is rendered inline by src/components/emoji.tsx. New files are
+fetched by scripts/vendor-emoji.ts.
+
+CC-BY requires attribution wherever the artwork is used. A visible credit is
+shown in the site footer (src/app/(site)/layout.tsx).

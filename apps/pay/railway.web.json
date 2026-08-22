@@ -1,0 +1,13 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "buildCommand": "npm ci && npm run generate --workspace=gnomepay && npm run build --workspace=gnomepay"
+  },
+  "deploy": {
+    "startCommand": "npm run start --workspace=gnomepay",
+    "preDeployCommand": "npm run migrate --workspace=gnomepay",
+    "healthcheckPath": "/api/health",
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 3
+  }
+}

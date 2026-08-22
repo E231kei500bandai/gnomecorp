@@ -1,0 +1,869 @@
+@import "tailwindcss";
+
+/*
+ * GnomeRadio design system.
+ *
+ * Dark is the default because this is a page people leave open overnight, but the
+ * light scheme is real rather than a courtesy: the studio screens get used at
+ * 10am on a bright monitor. One token set drives both, so a component class is
+ * written once and never branches on scheme.
+ *
+ * Structure matches the rest of the estate (apps/pay/src/app/globals.css): one
+ * @import, one @theme block, .gf-* player classes, and an .adm block for the dense
+ * studio console. There is no tailwind config file anywhere in this repo.
+ *
+ * `@theme static` rather than plain `@theme`: these variables are consumed by the
+ * hand-written component classes below and by arbitrary values in TSX
+ * (text-[color:var(--gf-muted)]), neither of which Tailwind's usage detection is
+ * guaranteed to see, and a pruned token renders as an unstyled page.
+ */
+
+@theme static {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  /* Surfaces, darkest to lightest. */
+  --gf-bg: #0a0a0c;
+  --gf-surface: #131317;
+  --gf-surface-2: #1b1b21;
+  --gf-border: #26262f;
+  --gf-border-2: #35353f;
+
+  /* Text, in descending emphasis. --gf-faint holds ~4.7:1 on the console bg, which
+     matters because timestamps and cue points render at 11 to 12px. */
+  --gf-text: #ecedf1;
+  --gf-muted: #9c9caa;
+  --gf-faint: #7e7e8b;
+
+  /* Amber is the station colour: transmitter lamps, VU needles, tube glow. */
+  --gf-primary: #f5a524;
+  --gf-primary-dark: #ffc45c;
+  --gf-primary-soft: #2b2009;
+  --gf-on-primary: #241701;
+
+  --gf-accent: #7aa2ff;
+  --gf-accent-dark: #a8c1ff;
+  --gf-accent-soft: #141c2e;
+  --gf-accent-ink: #b9ccff;
+
+  /* Reserved for one thing: the on-air lamp and the live badge. Using it anywhere
+     else is what makes it stop meaning anything. */
+  --gf-onair: #ff5145;
+  --gf-onair-soft: #33110e;
+
+  --gf-danger: #f2555a;
+  --gf-danger-soft: #351a1c;
+  --gf-on-danger: #2a0606;
+  --gf-warn: #f5b73d;
+  --gf-warn-soft: #332711;
+  --gf-ok: #3ddc97;
+  --gf-ok-soft: #0e2c22;
+
+  --gf-radius: 12px;
+  --gf-radius-sm: 8px;
+  --gf-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+:root {
+  color-scheme: dark;
+}
+
+/* Light scheme for anyone who asked for one. No preference still lands on dark. */
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+
+    --gf-bg: #f6f5f2;
+    --gf-surface: #ffffff;
+    --gf-surface-2: #f1efea;
+    --gf-border: #e2dfd8;
+    --gf-border-2: #cbc7bd;
+
+    --gf-text: #17171b;
+    --gf-muted: #55555f;
+    --gf-faint: #6e6e79;
+
+    --gf-primary: #a35c00;
+    --gf-primary-dark: #7d4600;
+    --gf-primary-soft: #fbf0dd;
+    --gf-on-primary: #ffffff;
+
+    --gf-accent: #2c5bd0;
+    --gf-accent-dark: #1e429e;
+    --gf-accent-soft: #e8eefc;
+    --gf-accent-ink: #1e429e;
+
+    --gf-onair: #cc2f22;
+    --gf-onair-soft: #fbe6e3;
+
+    --gf-danger: #c3282d;
+    --gf-danger-soft: #fbe7e8;
+    --gf-on-danger: #ffffff;
+    --gf-warn: #8a5b00;
+    --gf-warn-soft: #fbf1dc;
+    --gf-ok: #146c47;
+    --gf-ok-soft: #e3f4ec;
+
+    --gf-shadow: 0 1px 2px rgba(20, 18, 12, 0.06), 0 4px 14px rgba(20, 18, 12, 0.07);
+  }
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background-color: var(--gf-bg);
+  color: var(--gf-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+}
+
+/* Keyboard users get a visible ring everywhere; mouse clicks stay clean. */
+:focus-visible {
+  outline: 2px solid var(--gf-primary);
+  outline-offset: 2px;
+}
+
+/* --- Type --- */
+.gf-display {
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.15;
+}
+.gf-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+/* Elapsed and remaining counters sit next to each other and must not jitter. */
+.gf-timecode {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+.gf-link {
+  color: var(--gf-primary);
+  font-weight: 600;
+}
+.gf-link:hover {
+  text-decoration: underline;
+}
+
+/* Skip link: off screen until focused. */
+.gf-skip {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  background: var(--gf-surface);
+  color: var(--gf-text);
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--gf-border-2);
+  border-radius: var(--gf-radius-sm);
+}
+.gf-skip:focus {
+  left: 0.5rem;
+  top: 0.5rem;
+}
+
+/* --- Surfaces --- */
+.gf-card {
+  background: var(--gf-surface);
+  border: 1px solid var(--gf-border);
+  border-radius: var(--gf-radius);
+  box-shadow: var(--gf-shadow);
+}
+.gf-inset {
+  background: var(--gf-surface-2);
+  border: 1px solid var(--gf-border);
+  border-radius: var(--gf-radius-sm);
+}
+
+/* --- Buttons --- base is neutral; variants paint over it. --- */
+.gf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  line-height: 1.2;
+  color: var(--gf-text);
+  background: var(--gf-surface);
+  border: 1px solid var(--gf-border-2);
+  border-radius: 999px;
+  padding: 0.55rem 1.05rem;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.04s ease;
+}
+.gf-btn:hover:not(:disabled) {
+  background: var(--gf-surface-2);
+  border-color: var(--gf-primary);
+}
+.gf-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.gf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.gf-btn-primary {
+  color: var(--gf-on-primary);
+  background: var(--gf-primary);
+  border-color: var(--gf-primary);
+}
+.gf-btn-primary:hover:not(:disabled) {
+  background: var(--gf-primary-dark);
+  border-color: var(--gf-primary-dark);
+}
+.gf-btn-danger {
+  color: var(--gf-on-danger);
+  background: var(--gf-danger);
+  border-color: var(--gf-danger);
+}
+.gf-btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.gf-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+}
+.gf-btn-ghost:hover:not(:disabled) {
+  background: var(--gf-surface-2);
+  border-color: var(--gf-border-2);
+}
+.gf-btn-sm {
+  font-size: 0.8rem;
+  padding: 0.35rem 0.8rem;
+}
+/* The tap-to-listen control. It is the only thing on the page that matters, so it
+   gets a size no other button uses. */
+.gf-btn-lg {
+  font-size: 1.05rem;
+  padding: 0.9rem 2rem;
+}
+
+/* --- Inputs --- */
+.gf-input,
+textarea.gf-input,
+select.gf-input {
+  width: 100%;
+  background: var(--gf-surface);
+  border: 1px solid var(--gf-border-2);
+  border-radius: var(--gf-radius-sm);
+  color: var(--gf-text);
+  padding: 0.55rem 0.7rem;
+  font-size: 0.92rem;
+  font-family: inherit;
+}
+.gf-input::placeholder {
+  color: var(--gf-faint);
+}
+.gf-input:focus {
+  outline: none;
+  border-color: var(--gf-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gf-primary) 22%, transparent);
+}
+.gf-label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--gf-muted);
+  margin-bottom: 0.3rem;
+}
+
+/* --- Badges --- */
+.gf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--gf-border-2);
+  color: var(--gf-muted);
+  background: var(--gf-surface-2);
+  white-space: nowrap;
+}
+.gf-badge-primary {
+  color: var(--gf-primary);
+  background: var(--gf-primary-soft);
+  border-color: color-mix(in srgb, var(--gf-primary) 35%, transparent);
+}
+.gf-badge-accent {
+  color: var(--gf-accent-ink);
+  background: var(--gf-accent-soft);
+  border-color: color-mix(in srgb, var(--gf-accent) 35%, transparent);
+}
+.gf-badge-ok {
+  color: var(--gf-ok);
+  background: var(--gf-ok-soft);
+  border-color: color-mix(in srgb, var(--gf-ok) 35%, transparent);
+}
+.gf-badge-warn {
+  color: var(--gf-warn);
+  background: var(--gf-warn-soft);
+  border-color: color-mix(in srgb, var(--gf-warn) 35%, transparent);
+}
+.gf-badge-danger {
+  color: var(--gf-danger);
+  background: var(--gf-danger-soft);
+  border-color: color-mix(in srgb, var(--gf-danger) 35%, transparent);
+}
+.gf-badge-onair {
+  color: var(--gf-onair);
+  background: var(--gf-onair-soft);
+  border-color: color-mix(in srgb, var(--gf-onair) 45%, transparent);
+}
+
+/* --- On-air lamp --- one job, one colour, and it stops moving for anyone who
+   asked for less motion. */
+.gf-lamp {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--gf-faint);
+  flex: none;
+}
+.gf-lamp-live {
+  background: var(--gf-onair);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--gf-onair) 60%, transparent);
+  animation: gf-lamp 2.4s ease-out infinite;
+}
+@keyframes gf-lamp {
+  70% {
+    box-shadow: 0 0 0 0.4rem transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* --- Meter --- elapsed within an item, level, budget, queue depth. --- */
+.gf-meter {
+  height: 6px;
+  width: 100%;
+  background: var(--gf-surface-2);
+  border: 1px solid var(--gf-border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.gf-meter-fill {
+  height: 100%;
+  background: var(--gf-primary);
+  border-radius: 999px;
+  transition: width 0.25s linear;
+}
+/* Marks the post, the instant a talkover has to be finished by. */
+.gf-meter-post {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--gf-onair);
+}
+
+/* --- Table shell --- */
+.gf-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+.gf-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--gf-faint);
+  padding: 0.5rem 0.7rem;
+  border-bottom: 1px solid var(--gf-border);
+  white-space: nowrap;
+}
+.gf-table td {
+  padding: 0.5rem 0.7rem;
+  border-bottom: 1px solid var(--gf-border);
+  vertical-align: middle;
+}
+.gf-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.gf-table tbody tr:hover {
+  background: var(--gf-surface-2);
+}
+.gf-table .num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Skeleton pulse for loading.tsx */
+.gf-skeleton {
+  background: var(--gf-surface-2);
+  border-radius: var(--gf-radius-sm);
+  animation: gf-pulse 1.5s ease-in-out infinite;
+}
+@keyframes gf-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gf-lamp-live,
+  .gf-skeleton {
+    animation: none;
+  }
+  .gf-meter-fill {
+    transition: none;
+  }
+}
+
+/* ===================================================================== */
+/* Studio console: flat and dense, for screens that show 60 rows at once. */
+/* Scoped to .adm and driven off the same tokens, so it follows the scheme */
+/* instead of carrying a second hardcoded palette.                        */
+/* ===================================================================== */
+.adm {
+  --adm-bg: var(--gf-bg);
+  --adm-surface: var(--gf-surface);
+  --adm-surface-2: var(--gf-surface-2);
+  --adm-border: var(--gf-border);
+  --adm-border-2: var(--gf-border-2);
+  --adm-text: var(--gf-text);
+  --adm-dim: var(--gf-muted);
+  --adm-faint: var(--gf-faint);
+  --adm-pos: var(--gf-ok);
+  --adm-neg: var(--gf-danger);
+  --adm-warn: var(--gf-warn);
+  --adm-accent: var(--gf-primary);
+
+  background: var(--adm-bg);
+  color: var(--adm-text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.adm-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The console nav and the workbench tab strips share one vocabulary: the studio is
+   four destinations on one bar, and a workbench is one shell with tabs, never more
+   routes in a rail. */
+.adm-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.8rem;
+  border-radius: 6px 6px 0 0;
+  color: var(--adm-dim);
+  font-size: 0.85rem;
+  white-space: nowrap;
+  box-shadow: inset 0 -2px 0 transparent;
+  transition: color 0.1s, background 0.1s, box-shadow 0.1s;
+}
+.adm-tab:hover {
+  color: var(--adm-text);
+  background: var(--adm-surface);
+}
+.adm-tab.active {
+  color: var(--adm-text);
+  background: var(--adm-surface);
+  box-shadow: inset 0 -2px 0 var(--adm-accent);
+}
+.adm-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  overflow-x: auto;
+}
+
+/* Instrument readouts: a dense label/value list, deliberately not a card grid. */
+.adm-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0;
+}
+.adm-readout + .adm-readout {
+  border-top: 1px solid var(--adm-border);
+}
+
+.adm-topbar {
+  background: var(--adm-bg);
+  border-bottom: 1px solid var(--adm-border);
+}
+
+/* A panel: flat fill, hairline border, no shadow. Humane, not intimidating:
+   enough radius and padding that a volunteer reads it as an app, not a rack. */
+.adm-card {
+  background: var(--adm-surface);
+  border: 1px solid var(--adm-border);
+  border-radius: 6px;
+}
+/* The strip across the top of a panel: its name and its controls. */
+.adm-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0.8rem;
+  border-bottom: 1px solid var(--adm-border);
+  background: color-mix(in srgb, var(--adm-surface) 60%, var(--adm-bg));
+  border-radius: 6px 6px 0 0;
+}
+/* A hairline-tiled strip: one outer border, 1px seams, flat cells. */
+.adm-tiles {
+  display: grid;
+  gap: 1px;
+  background: var(--adm-border);
+  border: 1px solid var(--adm-border);
+}
+.adm-tiles > * {
+  background: var(--adm-surface);
+}
+/* Labels are sentences, not silkscreen. Uppercase micro-type reads as a machine
+   talking to itself; the studio talks to a person. */
+.adm-kpi-label {
+  font-size: 0.74rem;
+  color: var(--adm-faint);
+}
+.adm-section-title {
+  font-size: 0.82rem;
+  color: var(--adm-dim);
+  font-weight: 600;
+}
+
+.adm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+.adm-table th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 0.72rem;
+  color: var(--adm-faint);
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--adm-border);
+  white-space: nowrap;
+}
+.adm-table td {
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--adm-border);
+  vertical-align: middle;
+}
+.adm-table tbody tr:hover {
+  background: var(--adm-surface-2);
+}
+.adm-table .num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.adm-input,
+.adm-select,
+.adm-textarea {
+  background: var(--adm-bg);
+  border: 1px solid var(--adm-border-2);
+  color: var(--adm-text);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.85rem;
+  font-family: inherit;
+}
+.adm-input:focus,
+.adm-select:focus,
+.adm-textarea:focus {
+  outline: none;
+  border-color: var(--adm-accent);
+}
+.adm-input::placeholder,
+.adm-textarea::placeholder {
+  color: var(--adm-faint);
+}
+
+.adm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: var(--adm-surface-2);
+  border: 1px solid var(--adm-border-2);
+  color: var(--adm-text);
+  border-radius: 6px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.82rem;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.1s, filter 0.1s;
+}
+.adm-btn:hover:not(:disabled) {
+  border-color: var(--adm-accent);
+}
+.adm-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.adm-btn-primary {
+  background: var(--adm-accent);
+  border-color: var(--adm-accent);
+  color: var(--gf-on-primary);
+  font-weight: 600;
+}
+.adm-btn-pos {
+  background: var(--adm-pos);
+  border-color: var(--adm-pos);
+  color: #052a1c;
+  font-weight: 600;
+}
+.adm-btn-danger {
+  background: var(--adm-neg);
+  border-color: var(--adm-neg);
+  color: var(--gf-on-danger);
+  font-weight: 600;
+}
+
+/* A state tag: colored text on a dim field, sentence case, quiet. */
+.adm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.7rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 4px;
+  border: 0;
+  background: var(--adm-surface-2);
+  color: var(--adm-dim);
+  white-space: nowrap;
+}
+
+/* A track state: a dot and a plain word, from src/lib/plain.ts. */
+.adm-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.adm-state-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  flex: none;
+}
+.adm-pill-pos {
+  color: var(--adm-pos);
+  background: color-mix(in srgb, var(--adm-pos) 14%, transparent);
+}
+.adm-pill-neg {
+  color: var(--adm-neg);
+  background: color-mix(in srgb, var(--adm-neg) 14%, transparent);
+}
+.adm-pill-warn {
+  color: var(--adm-warn);
+  background: color-mix(in srgb, var(--adm-warn) 14%, transparent);
+}
+
+.adm-pos { color: var(--adm-pos); }
+.adm-neg { color: var(--adm-neg); }
+.adm-warn { color: var(--adm-warn); }
+.adm-dim { color: var(--adm-dim); }
+.adm-faint { color: var(--adm-faint); }
+.adm-link { color: var(--adm-accent); }
+.adm-link:hover { text-decoration: underline; }
+
+/* ===================================================================== */
+/* The radio. The listener page is an object on a wall, not a web card:   */
+/* a lacquered unit with a glass display, a tuner band, one knob and a    */
+/* speaker grille. The glass stays dark and glows amber in both schemes,  */
+/* the way a real dial lamp ignores the room.                             */
+/* ===================================================================== */
+.rf-unit {
+  --rf-glow: #ffb638;
+  --rf-glow-strong: #ffd27a;
+  position: relative;
+  background: linear-gradient(
+    175deg,
+    color-mix(in srgb, var(--gf-surface) 92%, white 8%) 0%,
+    var(--gf-surface) 34%,
+    color-mix(in srgb, var(--gf-surface) 84%, black) 100%
+  );
+  border: 1px solid var(--gf-border-2);
+  border-radius: 18px;
+  box-shadow: var(--gf-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  padding: 1.1rem 1.25rem 1.25rem;
+}
+.rf-brand {
+  font-weight: 700;
+  font-size: 0.95rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+/* Silkscreen: the tiny printed labels on the faceplate. */
+.rf-silk {
+  font-size: 0.58rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--gf-faint);
+  white-space: nowrap;
+}
+
+.rf-glass {
+  position: relative;
+  background: radial-gradient(120% 150% at 50% 0%, #1a1408 0%, #0e0b05 55%, #090704 100%);
+  border: 1px solid #000;
+  border-radius: 10px;
+  box-shadow:
+    inset 0 2px 12px rgba(0, 0, 0, 0.75),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+  font-family: var(--font-mono);
+}
+.rf-glow {
+  color: var(--rf-glow);
+  text-shadow: 0 0 7px color-mix(in srgb, var(--rf-glow) 45%, transparent);
+}
+.rf-glow-dim { color: color-mix(in srgb, var(--rf-glow) 60%, transparent); }
+.rf-glow-faint { color: color-mix(in srgb, var(--rf-glow) 36%, transparent); }
+
+/* The tuner band: a tick scale the needle travels as the item plays. */
+.rf-band {
+  position: relative;
+  height: 22px;
+  background:
+    repeating-linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--rf-glow) 40%, transparent) 0 1px,
+        transparent 1px 10%
+      )
+      bottom / 100% 100% no-repeat,
+    repeating-linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--rf-glow) 18%, transparent) 0 1px,
+        transparent 1px 2.5%
+      )
+      bottom / 100% 55% no-repeat;
+}
+.rf-needle {
+  position: absolute;
+  top: -3px;
+  bottom: -1px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--rf-glow-strong);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--rf-glow) 80%, transparent);
+}
+/* Tuning sweep while the handshake runs. The sweeping needle carries no inline
+   left, so the keyframes own the property. */
+.rf-needle-sweep {
+  animation: rf-sweep 1.4s ease-in-out infinite alternate;
+}
+@keyframes rf-sweep {
+  from { left: 4%; }
+  to { left: 96%; }
+}
+
+/* The knob: press to listen, press to stop. The face rotates a few degrees when
+   the set is on, the way a power knob holds its click position. */
+.rf-knob {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  flex: none;
+  border-radius: 999px;
+  border: 2px solid var(--gf-border-2);
+  cursor: pointer;
+  background: repeating-conic-gradient(
+    color-mix(in srgb, var(--gf-surface-2) 88%, white 6%) 0deg 8deg,
+    var(--gf-surface-2) 8deg 16deg
+  );
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+.rf-knob:active {
+  transform: translateY(1px);
+}
+.rf-knob-face {
+  position: absolute;
+  inset: 12px;
+  border-radius: 999px;
+  border: 1px solid var(--gf-border-2);
+  background: radial-gradient(
+    circle at 34% 28%,
+    color-mix(in srgb, var(--gf-surface) 72%, white 9%),
+    var(--gf-surface) 62%
+  );
+  transition: transform 0.25s ease;
+}
+.rf-knob[data-on="true"] .rf-knob-face {
+  transform: rotate(42deg);
+}
+.rf-knob-notch {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 2px;
+  height: 10px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--gf-muted);
+}
+.rf-knob-dot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 999px;
+  background: var(--gf-border-2);
+}
+.rf-knob[data-on="true"] .rf-knob-dot {
+  background: var(--rf-glow);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--rf-glow) 75%, transparent);
+}
+
+/* Speaker grille: vertical slats. Decorative, and it is what makes the unit read
+   as a radio from across the room. */
+.rf-grille {
+  border-radius: 8px;
+  background: repeating-linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--gf-border) 85%, transparent) 0 2px,
+    transparent 2px 6px
+  );
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.rf-fader {
+  width: 100%;
+  accent-color: var(--rf-glow, #ffb638);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rf-needle-sweep {
+    animation: none;
+    left: 50% !important;
+  }
+  .rf-knob-face {
+    transition: none;
+  }
+}

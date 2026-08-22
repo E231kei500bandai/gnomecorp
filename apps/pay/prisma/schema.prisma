@@ -1,0 +1,1235 @@
+// GnomePay - Prisma schema (Phase 0: identity + per-site mirror).
+// GnomePay does NOT custody site wallets; cached balances here are a read-only
+// mirror for the unified view. Money values are Decimal(18,2), never Float.
+//
+// KEY DESIGN: the canonical cross-site identity lives in `Identity` (one per
+// Discord account), NOT in the Auth.js `User`. The backfill builds Identity rows
+// for people who exist on the sites but have never visited GnomePay, so it cannot
+// use `User` (Auth.js owns User creation on OAuth sign-in). `User` is just the
+// GnomePay login principal, linked to Identity by discordId.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// --- Auth.js (NextAuth v5) login principal ---
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  role          Role      @default(USER)
+  discordId     String?   @unique // set on first OAuth link; joins to Identity
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts Account[]
+  sessions Session[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+enum Role {
+  USER
+  ADMIN
+  SUPER_ADMIN // owner tier; rooted ONLY in SUPER_ADMIN_MC_UUIDS (see src/lib/roles.ts)
+}
+
+// --- Canonical cross-site identity (one per Discord account) ---
+// Built by the unify backfill from the sites. Holds the ONE canonical Minecraft
+// link, reused everywhere (no per-site re-verification). mcUuid is null when the
+// person has a Discord account on a site but has not linked MC anywhere yet.
+
+model Identity {
+  id             String      @id @default(cuid())
+  discordId      String      @unique
+  mcUuid         String?     @unique // canonical verified Minecraft UUID
+  mcName         String?
+  linkStatus     LinkStatus?
+  provenSite     Site? // earliest site we observed the canonical link on
+  linkedAt       DateTime? // earliest link time observed across sites
+  lastVerifiedAt DateTime?
+  firstSeenAt    DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  siteLinks SiteLink[]
+}
+
+enum LinkStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum Site {
+  FUNDME
+  STACK
+  GNOMEPAY // first-party link proven on GnomePay itself (micro-deposit)
+}
+
+// --- Per-site presence + balance mirror ---
+// One row per (identity, site) the person exists on. Records their id on that
+// site, the MC link as seen there (for conflict detection), and a cached wallet
+// balance for the unified view. NOT a source of truth for money.
+
+model SiteLink {
+  id               String    @id @default(cuid())
+  identityId       String
+  site             Site
+  siteUserId       String // the person's user id on that site
+  mcUuid           String? // MC uuid as linked on that site
+  mcName           String?
+  linkedOnSite     Boolean   @default(false)
+  cachedBalance    Decimal?  @db.Decimal(18, 2)
+  balanceUpdatedAt DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  identity Identity @relation(fields: [identityId], references: [id], onDelete: Cascade)
+
+  @@unique([identityId, site])
+  @@unique([site, siteUserId])
+  @@index([site])
+}
+
+// --- Estate money movement (orchestrated; GnomePay stays non-custodial) ---
+// One row per money op a user initiates from GnomePay (withdraw to their in-game
+// account, send to a player/firm). GnomePay validates identity + owns the
+// idempotency key; the site executes the real reserve-then-send with its own
+// treasury token. This is the unified record for history + reconcile, NOT custody.
+
+model MoneyOp {
+  id             String    @id @default(cuid())
+  identityId     String
+  site           Site // which wallet the funds move from
+  kind           String // "withdraw" | "transfer_player" | "transfer_firm" | "cross_site"
+  amount         Decimal   @db.Decimal(18, 2)
+  status         String    @default("PENDING") // PENDING | SENT | FAILED | NEEDS_RECONCILE
+  toUuid         String? // destination player uuid (withdraw / transfer_player)
+  toFirm         String? // destination firm name (transfer_firm)
+  toSite         String? // cross_site destination ("FUNDME" | "STACK"); authoritative, not the display label
+  toLabel        String? // resolved recipient name, for display
+  idempotencyKey String    @unique // frozen; the site dedupes on it
+  error          String?
+  attempts       Int       @default(0) // send/re-drive attempts, for the admin queue
+  lastAttemptAt  DateTime?
+  acknowledgedAt DateTime? // admin reviewed a terminal FAILED op; drops it from the actionable queue
+  acknowledgedBy String? // admin user id
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([identityId, createdAt])
+  @@index([status])
+}
+
+// --- Identity conflicts surfaced during unify (reviewed, never auto-merged) ---
+
+model IdentityConflict {
+  id           String         @id @default(cuid())
+  kind         ConflictKind
+  discordId    String?
+  mcUuid       String?
+  detail       Json // the conflicting (site, siteUserId, mcUuid, mcName) tuples
+  status       ConflictStatus @default(OPEN)
+  resolvedUuid String?
+  note         String?
+  reviewedBy   String? // GnomePay user id who actioned it (admin)
+  reviewedAt   DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@index([status])
+  @@index([kind, discordId, mcUuid])
+}
+
+enum ConflictKind {
+  DISCORD_MULTIPLE_MC // one Discord, different MC UUIDs across sites
+  MC_MULTIPLE_DISCORD // one MC UUID, different Discord accounts across sites
+}
+
+enum ConflictStatus {
+  OPEN // surfaced by unify, awaiting review
+  RESOLVED // reviewed, benign (e.g. one person, allowed) - canonical kept
+  FLAGGED // reviewed, confirmed rule violation (e.g. alts) - tracked for action
+  IGNORED // not a real conflict / dismissed
+}
+
+// --- First-party Minecraft linking (micro-deposit challenge, proven on GnomePay) ---
+// A signed-in user proves control of a Minecraft account by paying an exact, unique
+// micro-amount to the GnomeBeacon account. The ad-deposit ingest matches the posting's
+// attested payer uuid + amount to an OPEN challenge and finalizes the canonical link.
+// Identity is decided by the attested payer uuid, never by discordId; the amount only
+// selects which OPEN challenge to finalize (and is never a round x.00/x.50 tip).
+model LinkChallenge {
+  id             String    @id @default(cuid())
+  discordId      String
+  amount         Decimal   @db.Decimal(18, 2)
+  status         String    @default("OPEN") // OPEN | MATCHED | EXPIRED | CANCELLED
+  expiresAt      DateTime
+  resolvedMcUuid String?
+  resolvedMcName String?
+  txnId          BigInt?
+  postingId      BigInt?
+  settledAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, amount])
+  @@index([discordId, status])
+}
+
+// --- General audit log ---
+
+model AuditLog {
+  id     String   @id @default(cuid())
+  at     DateTime @default(now())
+  actor  String? // user id, "system", or "service:<site>"
+  action String
+  detail Json?
+
+  @@index([at])
+}
+
+// ============================================================
+// GnomeAds - self-serve advertising module.
+// Full design: docs/gnome-ads-plan.md (in the GnomeStats repo).
+// Money invariants: an ad clears at a WHOLE-CENT `price` (min $0.02), stored in
+// Decimal(18,2). The only sub-cent quantity is a publisher's 50% of an odd-cent
+// price, which accrues in Decimal(18,3) (half-cents are exact at 3dp) and pays
+// out at the whole-cent floor with the remainder carried. Never a Float.
+// Publishers are a REGISTRY (rows), independent of the identity `Site` enum, so
+// future GnomeCorp sites and partner sites join without a schema change.
+// ============================================================
+
+enum PublisherKind {
+  FIRST_PARTY
+  PARTNER
+}
+
+enum PublisherStatus {
+  PENDING // registered, not yet serving (partners start here)
+  ACTIVE // serving; requires a registered payout account
+  PAUSED // was active, temporarily off (admin/owner); can be reactivated
+  REJECTED // application declined in review; terminal, not reactivated
+}
+
+enum PayoutKind {
+  PLAYER // DCAPI to-player (by uuid)
+  FIRM // DCAPI to-firm / by firm account id
+}
+
+enum CampaignStatus {
+  DRAFT
+  PENDING_REVIEW
+  ACTIVE
+  PAUSED
+  REJECTED
+  COMPLETED
+}
+
+enum CreativeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum AdLedgerKind {
+  DEPOSIT
+  SPEND
+  REFUND
+  ADJUST
+}
+
+enum PayoutStatus {
+  QUEUED // snapshotted, not yet sent
+  SENT
+  FAILED
+  HELD // withheld by the fraud gate, awaiting review
+  NEEDS_RECONCILE // ambiguous send (transient failure); resolved against the Treasury ledger
+}
+
+// Standard ad-unit placements (Danbo model): header/footer × desktop/mobile.
+// Desktop units are 728x90 leaderboards; mobile units are 300x250 rectangles.
+enum Placement {
+  DESKTOP_HEADER
+  DESKTOP_FOOTER
+  MOBILE_HEADER
+  MOBILE_FOOTER
+  WATCH_EARN // standalone 300x250 rewarded slot (custom, per-publisher; not auto-seeded)
+}
+
+// --- Publisher registry (a site or partner that serves our ads) ---
+
+model Publisher {
+  id                 String          @id @default(cuid())
+  slug               String          @unique // "stats", "stack", "partner-xyz"
+  name               String
+  kind               PublisherKind
+  status             PublisherStatus @default(PENDING)
+  // Payout target: the STABLE resolved DCAPI account id (not a renameable firm
+  // display name). 50% revenue share lands here via hourly transfers.
+  payoutKind         PayoutKind
+  payoutAccountId    Int
+  payoutRef          String // display label of the ACTIVE destination (player or firm name); admin UI + owner dashboard
+  pendingPayoutFirm  String? // a firm destination the owner requested, awaiting admin verification/approval
+  payoutDelayHours   Int             @default(0) // 0 = next hourly run (first-party)
+  revShareBps        Int             @default(5000) // flat 50%
+  // Offered to advertisers in the campaign builder. false hides it from new
+  // campaigns (the picker + create/submit); existing campaigns keep serving + paying.
+  listedForCampaigns Boolean         @default(true)
+  baseUrl            String?
+  ownerIdentityId    String? // applicant's canonical identity (self-serve partners); null for first-party
+  contactNote        String? // what the applicant told us about their site, for review
+  reviewNote         String? // admin note shown to the owner on rejection / suspension
+  appliedAt          DateTime? // when a self-serve partner applied
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  zones     Zone[]
+  tokens    PublisherToken[]
+  campaigns Campaign[]
+  decisions AdDecision[]
+  earnings  PublisherEarning[]
+  payouts   PublisherPayout[]
+
+  @@index([ownerIdentityId])
+}
+
+// Multiple active tokens per publisher enable zero-downtime rotation; revoke by
+// flipping status. `id` is the public prefix presented alongside the secret.
+model PublisherToken {
+  id          String    @id @default(cuid())
+  publisherId String
+  tokenHash   String // sha-256(secret)
+  label       String?
+  status      String    @default("ACTIVE") // ACTIVE | REVOKED
+  createdAt   DateTime  @default(now())
+  lastUsedAt  DateTime?
+
+  publisher Publisher @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+
+  @@index([publisherId])
+}
+
+// An ad unit a publisher offers: a fixed-size banner at a standard placement.
+// id is "<publisherSlug>.<placement-kebab>", e.g. "stats.desktop-footer".
+model Zone {
+  id           String    @id
+  publisherId  String
+  name         String // display, e.g. "Desktop footer"
+  placement    Placement
+  width        Int // 728 (desktop) or 300 (mobile)
+  height       Int // 90 (desktop) or 250 (mobile)
+  status       String    @default("ACTIVE") // ACTIVE | RETIRED
+  lastServedAt DateTime? // last unit request seen, for the embed-health chip
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  publisher Publisher @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+
+  @@index([publisherId])
+}
+
+// --- Advertiser prepaid account (tied to a canonical identity) ---
+
+model AdAccount {
+  id             String   @id @default(cuid())
+  identityId     String   @unique // funding is matched to the canonical MC identity
+  balance        Decimal  @default(0) @db.Decimal(18, 2)
+  unflushedSpend Decimal  @default(0) @db.Decimal(18, 2) // whole cents pending a ledger batch
+  status         String   @default("ACTIVE") // ACTIVE | FROZEN
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  campaigns   Campaign[]
+  ledger      AdLedgerEntry[]
+  withdrawals AdWithdrawal[]
+}
+
+model AdLedgerEntry {
+  id           String       @id @default(cuid())
+  accountId    String
+  kind         AdLedgerKind
+  amount       Decimal      @db.Decimal(18, 2) // signed: +deposit/refund, -spend
+  ref          String?
+  balanceAfter Decimal      @db.Decimal(18, 2)
+  createdAt    DateTime     @default(now())
+
+  account AdAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+}
+
+model Campaign {
+  id             String          @id @default(cuid())
+  accountId      String
+  publisherId    String // a campaign runs on ONE publisher (per-site onboarding)
+  name           String
+  status         CampaignStatus  @default(DRAFT)
+  landingUrl     String // one click destination for the whole campaign
+  zones          String[] // targeted ad-unit ids on this publisher; empty = all its units
+  countries      String[] // ISO 3166-1 alpha-2; empty = worldwide
+  daypartStart   Int? // viewer-local hour 0-23 inclusive; null = all day
+  daypartEnd     Int? // exclusive; wrap-around allowed (20 -> 2). start==end rejected at input.
+  fixedStart     Int? // optional absolute-time recurring window (event promos)
+  fixedEnd       Int?
+  fixedTz        String? // IANA tz the fixed window is evaluated in
+  maxBid         Decimal         @db.Decimal(18, 2) // per ad served, whole cents, >= ADS_MIN_PRICE
+  dailyBudget    Decimal?        @db.Decimal(18, 2)
+  totalBudget    Decimal         @db.Decimal(18, 2)
+  spentTotal     Decimal         @default(0) @db.Decimal(18, 2)
+  spentDay       Decimal         @default(0) @db.Decimal(18, 2)
+  dayKey         String? // "YYYY-MM-DD" in ADS_DAY_TZ; reset by worker + lazily on read
+  freqCapDaily   Int             @default(3)
+  startAt        DateTime?
+  endAt          DateTime?
+  sweptAt        DateTime? // set when the final round-up payout sweep has run
+  adminHold      Boolean         @default(false) // admin kill switch; the owner cannot resume a held campaign
+  holdReason     String? // advertiser-facing hold explanation (reviewNote stays admin-facing)
+  reviewNote     String?
+  heldFromStatus CampaignStatus? // status when the hold landed; release restores ACTIVE (owner pauses stay paused)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  account   AdAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  publisher Publisher    @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+  creatives Creative[]
+  decisions AdDecision[]
+
+  @@index([status])
+  @@index([accountId])
+  @@index([publisherId])
+}
+
+// A banner image for one ad-unit size. A campaign has one creative per size it
+// runs (728x90 desktop and/or 300x250 mobile). The image IS the ad.
+model Creative {
+  id         String         @id @default(cuid())
+  campaignId String
+  status     CreativeStatus @default(PENDING)
+  width      Int // 728 or 300
+  height     Int // 90 or 250
+  asset      Bytes // banner image bytes (capped)
+  assetMime  String
+  reviewNote String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId])
+  @@index([campaignId, status, width, height]) // decide picks the creative by size
+}
+
+// One auction outcome. Billed at most once, when the viewability beacon confirms
+// (impressionAt set atomically). Pruned after rollup into AdStatDay.
+model AdDecision {
+  id           String    @id @default(cuid())
+  campaignId   String
+  creativeId   String
+  publisherId  String
+  zone         String
+  price        Decimal   @db.Decimal(18, 2) // whole-cent clearing price, locked at auction
+  viewerHash   String? // null on a viewer's first-ever pageview
+  country      String?
+  localHour    Int?
+  servedAt     DateTime  @default(now())
+  expiresAt    DateTime
+  impressionAt DateTime? // set once, atomically, on beacon confirm
+  clickAt      DateTime?
+
+  campaign  Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  publisher Publisher @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, servedAt])
+  @@index([viewerHash, campaignId, impressionAt]) // frequency capping
+  @@index([campaignId, impressionAt, expiresAt]) // reservation sum over outstanding decisions
+}
+
+// --- Rollups (permanent; decisions prune into these) ---
+
+model AdStatDay {
+  id          String  @id @default(cuid())
+  campaignId  String
+  publisherId String
+  zone        String
+  country     String // "" = unknown
+  day         String // YYYY-MM-DD (UTC)
+  decisions   Int     @default(0)
+  impressions Int     @default(0)
+  clicks      Int     @default(0)
+  spend       Decimal @default(0) @db.Decimal(18, 2)
+
+  @@unique([campaignId, publisherId, zone, country, day])
+  @@index([campaignId, day])
+}
+
+model AdStatHourLocal {
+  id          String  @id @default(cuid())
+  campaignId  String
+  day         String
+  localHour   Int
+  impressions Int     @default(0)
+  clicks      Int     @default(0)
+  spend       Decimal @default(0) @db.Decimal(18, 2)
+
+  @@unique([campaignId, day, localHour])
+}
+
+// --- Publisher revenue share (accrual + payout audit trail) ---
+
+model PublisherEarning {
+  id          String   @id @default(cuid())
+  publisherId String
+  campaignId  String
+  dayKey      String // UTC "YYYY-MM-DD" accrual bucket; payout delay gates whole buckets
+  accrued     Decimal  @default(0) @db.Decimal(18, 3) // half-cents exact; pays at whole-cent floor
+  impressions Int      @default(0) // unpaid impressions; snapshotted into a payout then reset
+  updatedAt   DateTime @updatedAt
+
+  publisher Publisher @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+
+  @@unique([publisherId, campaignId, dayKey])
+}
+
+model PublisherPayout {
+  id          String       @id @default(cuid())
+  publisherId String
+  campaignId  String
+  hourKey     String // "YYYY-MM-DDTHH" UTC
+  impressions Int          @default(0)
+  amount      Decimal      @db.Decimal(18, 2)
+  memo        String
+  idemKey     String       @unique // "payout:<id>" - locks key to the frozen body
+  status      PayoutStatus @default(QUEUED)
+  dcapiTxnId  BigInt?
+  error       String? // last send error while reserved-but-unsent (outbox)
+  attempts    Int          @default(0)
+  createdAt   DateTime     @default(now())
+  sentAt      DateTime?
+
+  publisher Publisher @relation(fields: [publisherId], references: [id], onDelete: Cascade)
+
+  @@index([publisherId, campaignId])
+  @@index([status])
+}
+
+// Advertiser ad-credit withdrawal: the uncommitted (available) balance an advertiser
+// pulls back out of GnomeBeacon to their linked in-game account. Outbox, mirroring
+// PublisherPayout: reserve (decrement AdAccount.balance + ADJUST ledger row) in the
+// web, then the worker sends from the GnomeBeacon account and marks SENT/FAILED (a
+// terminal failure credits the amount back).
+model AdWithdrawal {
+  id          String       @id @default(cuid())
+  accountId   String
+  identityId  String // canonical identity that owns the ad account
+  toAccountId Int // DC account resolved from the owner's linked mcUuid, frozen at request
+  amount      Decimal      @db.Decimal(18, 2)
+  memo        String
+  idemKey     String       @unique // "adwd:<id>" - locks the key to the frozen body
+  status      PayoutStatus @default(QUEUED)
+  dcapiTxnId  BigInt?
+  error       String? // last send error while reserved-but-unsent (outbox)
+  attempts    Int          @default(0)
+  createdAt   DateTime     @default(now())
+  sentAt      DateTime?
+
+  account AdAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId])
+  @@index([status])
+}
+
+// --- Treasury deposit ingest (advertiser funding) ---
+
+model AdDepositCursor {
+  id        String   @id @default("singleton")
+  lastTxnId BigInt   @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+model AdProcessedPosting {
+  postingId BigInt   @id
+  createdAt DateTime @default(now())
+}
+
+model AdUnmatchedDeposit {
+  id            String    @id @default(cuid())
+  postingId     BigInt    @unique
+  txnId         BigInt
+  amount        Decimal   @db.Decimal(18, 2)
+  initiatorUuid String?
+  memo          String?
+  settledAt     DateTime
+  status        String    @default("OPEN") // OPEN | RESOLVED
+  resolvedAt    DateTime?
+  resolvedBy    String? // admin user id
+  resolution    String? // what was done (applied to identity / dismissed, with note)
+  createdAt     DateTime  @default(now())
+
+  @@index([status])
+}
+
+// --- Worker heartbeats (one row per scheduled job) ---
+
+model JobRun {
+  name           String    @id
+  lastStartedAt  DateTime
+  lastFinishedAt DateTime? // written on failure too, so it is not a freshness signal
+  lastSuccessAt  DateTime? // last run that finished ok; THIS is the freshness signal
+  ok             Boolean   @default(true)
+  lastError      String?
+  lastResult     Json? // last run's summary, truncated
+  runs           Int       @default(0)
+}
+
+// --- Admin kill switches + small runtime config (see src/lib/settings.ts) ---
+
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// --- Point-in-time output of the ads reconcile pass (solvency + drift history) ---
+
+model AdReconcileSnapshot {
+  id                 String   @id @default(cuid())
+  at                 DateTime @default(now())
+  solvent            Boolean
+  driftCount         Int
+  float              Decimal  @db.Decimal(18, 2) // live GnomeBeacon account balance
+  advertiserCredit   Decimal  @db.Decimal(18, 2)
+  publisherLiability Decimal  @db.Decimal(18, 3)
+  pendingWithdrawals Decimal  @db.Decimal(18, 2)
+  pendingPayouts     Decimal  @db.Decimal(18, 3)
+  surplus            Decimal  @db.Decimal(18, 3)
+  detail             Json?
+
+  @@index([at])
+}
+
+// --- Per-publisher/zone/day serving-health counters (unit route increments) ---
+
+model AdServeDay {
+  publisherId   String
+  zone          String
+  day           String // UTC "YYYY-MM-DD"
+  requests      Int    @default(0)
+  paidFills     Int    @default(0)
+  houseFills    Int    @default(0)
+  noFills       Int    @default(0)
+  beaconRejects Int    @default(0)
+
+  @@id([publisherId, zone, day])
+}
+
+// --- Ingest quarantine: un-appliable postings park here instead of wedging the
+// cursor (mirrors the stack/fundme deposit-ingest quarantine) ---
+
+model AdIngestQuarantine {
+  id         String    @id @default(cuid())
+  postingId  String    @unique
+  payload    Json // the raw posting, for replay after a fix
+  error      String
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
+  resolvedBy String? // admin user id
+  note       String?
+}
+
+// --- GnomeWhisper: private estate analytics (area "whisper", SUPER_ADMIN only).
+// Read-only mirrors of external data; no money moves through these tables. The
+// registry of pulled accounts lives in WHISPER_ACCOUNTS_JSON env, mirrored here
+// for cursors and balances. ---
+
+model WhisperAccount {
+  id            String    @id @default(cuid())
+  label         String    @unique // registry label, e.g. "GnomeCorp"
+  accountId     Int       @unique // DCAPI account id
+  kind          String // "PERSONAL" | "BUSINESS"
+  lastTxnId     BigInt    @default(0) // incremental feed cursor (DCAPI txnId)
+  cachedBalance Decimal?  @db.Decimal(18, 2)
+  balanceAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  txns WhisperTxn[]
+}
+
+model WhisperTxn {
+  id               String   @id @default(cuid())
+  accountId        Int // WhisperAccount.accountId
+  postingId        BigInt
+  txnId            BigInt
+  amount           Decimal  @db.Decimal(18, 2) // signed; negative = money out
+  memo             String?
+  settledAt        DateTime
+  initiatorUuid    String?
+  pluginSystem     String?
+  class            String // TRADE_SALE | TRADE_BUY | SALARY | TRANSFER_IN | TRANSFER_OUT | INTERNAL | CAPITAL | OTHER
+  // ChestShop rows only. Which of the four goods businesses this posting belongs to,
+  // derived from the memo verb plus the amount sign. The ChestShop sign owner is always
+  // party B in both memo grammars, so "we were credited on a bought-from" means we owned
+  // the sign, and so on for the other three. Null on every non-ChestShop row.
+  //   SHOP_SALE   a customer bought at our sign        (bought-from, credit)
+  //   SHOP_INTAKE our buy sign paid a player           (sold-to,     debit)
+  //   PROCUREMENT we bought at someone else's shop     (bought-from, debit)
+  //   LIQUIDATION we sold into someone else's buy sign (sold-to,     credit)
+  // SHOP_* is the desk; PROCUREMENT/LIQUIDATION is off-desk. Reporting them as one
+  // number merged two businesses and read as a single large loss.
+  tradeKind        String?
+  // Refines `class` without churning it. class stays a stable 7-value set so the
+  // recurring detector and every read path keep working; subclass carries the new
+  // meaning (TAX, FINE, DISPOSAL, GOV_PAYOUT).
+  subclass         String?
+  // Which named rule produced this row's class. Makes a misclassification
+  // attributable to a rule rather than to the file as a whole, and is what the
+  // review queue sorts by.
+  ruleKey          String?
+  // Classification is no longer frozen at insert. The replay job reclassifies any
+  // row below the current version, so a rule change is a reviewed diff instead of a
+  // hand-ported SQL migration that can drift from the TypeScript it mirrors.
+  classVersion     Int      @default(0)
+  counterparty     String? // display name parsed from memo
+  counterpartyUuid String?
+  itemName         String? // ChestShop rows only
+  qty              Int?
+  unitPrice        Decimal? @db.Decimal(18, 6)
+
+  account    WhisperAccount @relation(fields: [accountId], references: [accountId], onDelete: Cascade)
+  // Entity resolution, written by the classify job and versioned by classVersion.
+  // partyKey collapses the memo shapes: every "GnomeFundMe withdrawal <cuid>" is the
+  // same firm, and keeping the payout id in the key turned one party into fifty.
+  partyKey   String?
+  entityKey  String?
+  // Money that never left the estate. Materialised on the row rather than recomputed
+  // per query, because every surface needs it and a surface that forgets it
+  // double-counts.
+  eliminated Boolean        @default(false)
+
+  @@unique([accountId, postingId])
+  @@index([accountId, settledAt])
+  @@index([class, settledAt])
+  @@index([counterparty])
+  @@index([itemName])
+  @@index([partyKey])
+  @@index([eliminated])
+  @@index([tradeKind, settledAt])
+  @@index([subclass, settledAt])
+  @@index([classVersion])
+}
+
+/// One account, one UTC day, one closing balance. The estate had NO balance
+/// history: WhisperAccount.cachedBalance is a single scalar the 5-minute sync
+/// overwrites, so no as-of position was answerable and the cash bridge could only
+/// ever be a decomposition of its own closing figure.
+///
+/// Two independent numbers per row, deliberately not merged:
+///   derivedClose   SUM(WhisperTxn.amount) for the account up to end of day. Always
+///                  present. This is what the bridge decomposes.
+///   observedClose  the DCAPI /balance read, which comes from a DIFFERENT endpoint
+///                  than the posting feed. Present only on days a capture ran.
+///
+/// Their difference is the one genuine completeness detector in the estate: it
+/// catches a posting the feed never delivered, or delivered twice. It cannot catch
+/// a misclassification, because relabelling is invariant under any bucket sum.
+model WhisperAccountDay {
+  id                 String    @id @default(cuid())
+  accountId          Int
+  day                String // UTC "YYYY-MM-DD"; the spine is dense, including zero-movement days
+  derivedClose       Decimal   @db.Decimal(18, 2)
+  observedClose      Decimal?  @db.Decimal(18, 2)
+  observedAt         DateTime?
+  // Highest postingId the derived sum included at capture time. The balance read
+  // happens after the feed drain, so without a watermark a posting landing between
+  // the two reads shows up as drift that is really a race.
+  watermarkPostingId BigInt?
+  drift              Decimal?  @db.Decimal(18, 2) // observedClose - derivedClose, null when not observed
+  source             String // "DERIVED" | "OBSERVED"
+  updatedAt          DateTime  @updatedAt
+
+  @@unique([accountId, day])
+  @@index([day])
+  @@index([accountId, day])
+}
+
+model WhisperSiteDay {
+  id             String    @id @default(cuid())
+  site           String // "FUNDME" | "STACK"
+  day            String // UTC "YYYY-MM-DD"
+  flows          Json // [{ txnType, accountType, in, out }]
+  // LIVE snapshot, not an as-of figure, and only meaningful on the row whose day
+  // matches balanceAt. The sync used to write it onto every day in its 3-day
+  // re-request window, so 52 FUNDME rows carried 16 distinct blobs between them.
+  balancesByType Json
+  balanceAt      DateTime? // when balancesByType was actually observed; null = never
+  inFlight       Decimal   @db.Decimal(18, 2)
+  revenue        Decimal   @db.Decimal(18, 2) // site's own revenue for the day
+  payers         Int       @default(0)
+  detail         Json? // product lines, settlement flows, top counterparties
+  syncedAt       DateTime  @updatedAt
+
+  @@unique([site, day])
+  @@index([day])
+}
+
+model WhisperMarketDay {
+  id            String   @id @default(cuid())
+  itemKey       String
+  day           String // GnomeStats economy-server day key, opaque
+  avgUnitPrice  Decimal? @db.Decimal(18, 6)
+  totalQuantity BigInt   @default(0)
+  totalVolume   Decimal  @default(0) @db.Decimal(18, 2)
+  sales         BigInt   @default(0)
+  bestBuy       Decimal? @db.Decimal(18, 2) // cheapest in-stock buy at sync time
+  bestSell      Decimal? @db.Decimal(18, 2)
+  syncedAt      DateTime @updatedAt
+
+  @@unique([itemKey, day])
+  @@index([day])
+}
+
+// The item spine. One row per traded or listed item, carrying WHICH feeds know about
+// it, so a blank market cell is distinguishable from a zero and the coverage hole has
+// a size. The traded set is always the left side of every join: that is how the
+// uncovered names became visible at all.
+model WhisperItem {
+  itemKey    String  @id // GnomeStats Item.itemKey, the only join key
+  material   String?
+  itemName   String?
+  // material || "|" || itemName, NEVER the #code, which is a per-server sequential
+  // ChestShop id: grouping on it splits one item into twenty variants.
+  variantKey String?
+  sector     String?
+  isGambling Boolean @default(false)
+
+  firstTradedAt DateTime?
+  lastTradedAt  DateTime?
+  tradeRows     Int       @default(0)
+
+  // Per-feed coverage. Null means that feed has never returned this item, which is a
+  // different fact from a zero and renders differently everywhere.
+  marketSeenAt DateTime?
+  signSeenAt   DateTime?
+
+  updatedAt DateTime @updatedAt
+
+  @@index([lastTradedAt])
+  @@index([variantKey])
+}
+
+// The posted ladder, one row per sign per UTC day.
+//
+// TWO CLOCKS, stored separately and never collapsed. `observedAt` is when we read the
+// row and `stockAt` is upstream's own change instant, so a delta is datable to when it
+// happened rather than to when a crawl noticed.
+model WhisperSignDay {
+  id      String  @id @default(cuid())
+  shopId  String
+  day     String // UTC day of the observation, ours, not an opaque upstream key
+  itemKey String?
+
+  itemName  String?
+  material  String?
+  ownerName String?
+  world     String?
+  x         Int?
+  y         Int?
+  z         Int?
+
+  // "0.00" on buyPrice is a DISABLED buy side upstream, not a free item.
+  buyPrice     Decimal? @db.Decimal(18, 2)
+  sellPrice    Decimal? @db.Decimal(18, 2)
+  batchQty     Int?
+  currentStock Int?
+  stackSize    Int?
+  maxStockSeen Int?
+
+  active     Boolean @default(true)
+  offMarket  Boolean @default(false)
+  adminShop  Boolean @default(false)
+  itemCustom Boolean @default(false)
+
+  // The four upstream verdicts, each computed by GnomeStats against the whole market
+  // and not reconstructible here.
+  buySuppressed  Boolean @default(false)
+  suppressReason String?
+  passedOver     Boolean @default(false)
+  passedOverSell Boolean @default(false)
+
+  lastPriceChangeAt DateTime?
+  lastStockUpAt     DateTime?
+  lastStockDownAt   DateTime?
+  lastRealDepthAt   DateTime?
+  lastDrainedAt     DateTime?
+
+  stockAt    DateTime? // upstream's change clock
+  observedAt DateTime // our read
+
+  @@unique([shopId, day])
+  @@index([day])
+  @@index([itemKey, day])
+}
+
+// A standing question the tool keeps answering, with its answer's current state.
+//
+// The job writes state, weight, evidence and the clears. It NEVER writes an ack
+// column. That single discipline is what makes an acknowledgement survive every
+// re-run, and it is the AdIngestQuarantine pattern.
+//
+// An acknowledgement pins EVIDENCE, not time: reopening requires the evidence hash to
+// have changed AND the change to clear a per-kind material threshold. Acknowledging
+// "Sculk holds 59,019.00 dormant with no sign" silences it until the Sculk position
+// actually moves, permanently, rather than until a snooze expires.
+model WhisperFinding {
+  id          String @id @default(cuid())
+  key         String @unique // kind + ":" + subjectKey, stable across runs
+  kind        String
+  // What the finding is ABOUT, so one subject is one finding rather than one per row.
+  subjectType String
+  subjectKey  String
+
+  // BACKLOG | OPEN | CLEARED. The first run of a standing detector writes BACKLOG, so
+  // day one is a queue to work through rather than 180 rows all claiming to be new.
+  state    String
+  severity String // INTEGRITY | DECISION | COMMERCE
+  weight   Decimal @default(0) @db.Decimal(18, 2)
+
+  evidence     Json
+  // Hash over the MATERIAL fields only, so a re-run that changes nothing produces the
+  // same hash and an acknowledgement holds.
+  evidenceHash String
+
+  firstSeenAt DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+  clearedAt   DateTime?
+
+  // Ack columns. Written only by a human action, never by the job.
+  ackAt           DateTime?
+  ackBy           String?
+  ackNote         String?
+  ackEvidenceHash String?
+  snoozeUntil     DateTime?
+
+  // Which enumerated question this answers. A detector that maps to no question cannot
+  // be registered.
+  questionId String
+
+  // Flap detection: a finding that opens and clears repeatedly is a defect in the
+  // detector, not a fact about the estate.
+  cycles Int @default(0)
+
+  // Push dedup, persisted on the row rather than in an in-memory map that re-fires on
+  // every worker boot.
+  deliveredAt   DateTime?
+  deliveredHash String?
+
+  updatedAt DateTime @updatedAt
+
+  @@index([state, severity])
+  @@index([kind])
+  @@index([subjectType, subjectKey])
+}
+
+// Stable identity for a counterparty across every spelling and memo shape it appears
+// in. dcapi.getAccountByPlayer resolves the great majority of player names; a name it
+// cannot resolve stays UNRESOLVED, which is a different fact from being absent.
+model WhisperParty {
+  partyKey          String    @id
+  kind              String // PLAYER | FIRM | MEMO_ARTIFACT | UNRESOLVED
+  displayNames      String[]
+  resolvedUuid      String?
+  resolvedAccountId Int?
+  resolvedAt        DateTime?
+  // Whether identity was established as the row arrived or by the backfill, so a
+  // retroactive resolution is distinguishable from one made at the time.
+  resolvedAtIngest  Boolean   @default(false)
+  source            String?
+  firstSeenAt       DateTime  @default(now())
+  lastSeenAt        DateTime  @default(now())
+  rows              Int       @default(0)
+  gross             Decimal   @default(0) @db.Decimal(18, 2)
+
+  @@index([kind])
+  @@index([resolvedAccountId])
+}
+
+// Every change of verdict on a posting, one row per posting per version.
+//
+// A restatement is currently invisible: the classifier rewrites class, subclass and
+// ruleKey in place, and the only record is a JobRun.lastResult that the NEXT no-op run
+// overwrites. Between two commits in July, operating revenue moved by 8,376,142.17 and
+// nothing in the database could say which rows moved or why.
+model WhisperClassEvent {
+  id        String   @id @default(cuid())
+  accountId Int
+  postingId BigInt
+  at        DateTime
+
+  fromVersion Int
+  toVersion   Int
+
+  fromClass     String?
+  toClass       String
+  fromSubclass  String?
+  toSubclass    String?
+  fromRuleKey   String?
+  toRuleKey     String?
+  fromTradeKind String?
+  toTradeKind   String?
+
+  amount Decimal @db.Decimal(18, 2)
+
+  // OBSERVED means we watched it happen. RECONSTRUCTED means we replayed a historic
+  // ruleset against the write-once columns and dated it by the commit's deploy time:
+  // exact for labels, approximate for timestamps, and the flag is what keeps that
+  // honest rather than implied.
+  source String
+
+  @@unique([accountId, postingId, toVersion])
+  @@index([at])
+  @@index([toVersion])
+}
+
+// One row per ruleset version, with the build that applied it. This is where the
+// transition list goes instead of a JobRun result field a later run overwrites.
+model WhisperClassVersion {
+  version     Int      @id
+  appliedAt   DateTime
+  buildId     String?
+  gitSha      String?
+  rowsScanned Int      @default(0)
+  rowsChanged Int      @default(0)
+  transitions Json?
+  notes       String?
+}
+
+// What a period looked like when it was closed.
+//
+// Keyed on VERSION rather than on a calendar date, because a definition change is
+// invisible to any date-keyed snapshot: June's number moving is not a June event.
+model WhisperMeasureSnapshot {
+  id             String   @id @default(cuid())
+  periodKey      String
+  measureId      String
+  measureVersion Int
+  classVersion   Int
+  facetHash      String
+  value          Decimal  @db.Decimal(24, 6)
+  rowCount       Int      @default(0)
+  takenAt        DateTime @default(now())
+
+  @@unique([periodKey, measureId, measureVersion, classVersion, facetHash])
+  @@index([periodKey])
+}
+
+// An owner decision that survives replay.
+//
+// Keyed on the FACT key (accountId, postingId), never on WhisperTxn.id, which is a
+// cuid on a rebuildable mirror, and never on txnId, which is duplicated across the two
+// legs of an intra-estate transfer.
+model WhisperTxnOverride {
+  id        String @id @default(cuid())
+  accountId Int
+  postingId BigInt
+
+  class     String?
+  subclass  String?
+  entityKey String?
+  reason    String
+
+  actorUuid         String?
+  // What the ruleset said at the time the override was made, so a later reader can see
+  // whether the rules have since caught up and the override became redundant.
+  supersededClass   String?
+  supersededRuleKey String?
+  acknowledgedAt    DateTime?
+  acknowledgedBy    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([accountId, postingId])
+}
+
+// Firm treasury cash as an OBSERVATION, read through the public balance endpoint.
+//
+// Cash only, deliberately. There is no derived own-funds column here, because the
+// claim-type split arrives from each site's own ledger and is empty on every
+// backfilled day: a column computed from that would assert a split nobody measured.
+model WhisperFirmDay {
+  accountId    Int
+  day          String
+  treasuryCash Decimal  @db.Decimal(18, 2)
+  label        String?
+  observedAt   DateTime
+
+  @@id([accountId, day])
+  @@index([day])
+}
+
+// The competitive frame per item per day, with OUR OWN signs excluded upstream.
+//
+// Item.minBuyPrice upstream is computed over every shop including ours, so a
+// "cheapest seller" badge against it is a tautology wherever we are the only seller.
+// These figures come from the context route, which removes our shop ids before
+// aggregating.
+model WhisperCompetitorDay {
+  itemKey String
+  day     String
+
+  competingShops Int      @default(0)
+  cheapestBuy    Decimal? @db.Decimal(18, 2)
+  bestSell       Decimal? @db.Decimal(18, 2)
+
+  // Our own posted prices on the same day, so rank is computed here rather than
+  // asserted upstream.
+  ourBuy  Decimal? @db.Decimal(18, 2)
+  ourSell Decimal? @db.Decimal(18, 2)
+
+  observedAt DateTime
+
+  @@id([itemKey, day])
+  @@index([day])
+}
+
+// Per-sign change history, scoped to a selling era.
+//
+// listingId is what stops a repurposed sign inheriting the previous item's stock
+// deltas, which is the exact poisoning the upstream listing model exists to prevent.
+model WhisperSignEvent {
+  id           String   @id
+  shopId       String
+  capturedAt   DateTime
+  buyPrice     Decimal? @db.Decimal(18, 2)
+  sellPrice    Decimal? @db.Decimal(18, 2)
+  currentStock Int?
+  active       Boolean
+  changeKind   String
+  listingId    String?
+
+  @@index([shopId, capturedAt])
+  @@index([capturedAt])
+}
+
+// A selling era on one sign: when it started carrying an item and when it stopped.
+model WhisperListing {
+  id          String    @id
+  shopId      String
+  itemKey     String?
+  material    String?
+  itemName    String?
+  openedAt    DateTime
+  closedAt    DateTime?
+  closeReason String?
+  // "live" means upstream watched this listing open. Anything else was inferred, and a
+  // surface dating an era should say which.
+  origin      String?
+
+  @@index([shopId, openedAt])
+  @@index([itemKey])
+}
+
+// A saved question: a path plus its query, restorable to the exact URL.
+model WhisperView {
+  id           String    @id @default(cuid())
+  name         String
+  path         String
+  query        Json
+  pinned       Boolean   @default(false)
+  sortIndex    Int       @default(0)
+  lastViewedAt DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([pinned, sortIndex])
+}
+
+// Since-last-look, keyed on a per-account postingId HIGH-WATER MARK rather than a
+// timestamp.
+//
+// postingId order and settledAt order agree with zero inversions across the whole
+// corpus, and (accountId, postingId) is the fact key. A timestamp cursor is wrong the
+// moment a backfill lands: rows arrive carrying old settledAt values and would be
+// silently skipped.
+//
+// The watermark is advanced ONLY by an explicit Server Action. Never on render: Link
+// prefetches in production, so a prefetched page would mark things seen that the owner
+// never opened, and the panel would be empty when they arrived.
+model WhisperSeen {
+  scope     String   @id // "global", or a WhisperView id
+  watermark Json // { "<accountId>": "<postingId>" }
+  seenAt    DateTime
+  seenBy    String
+}
+
+// A named list of keys, usable as a facet value. This is what turns the filter model
+// into an algebra: the counterparties that matched one query become reusable under a
+// different measure without restating them.
+model WhisperSet {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  kind        String // which dimension the keys belong to
+  keys        String[]
+  createdFrom Json?
+  createdAt   DateTime @default(now())
+}
+
+// Detected regular payments; rewritten wholesale by the whisperDetect job.
+model WhisperRecurring {
+  id           String   @id @default(cuid())
+  accountLabel String
+  counterparty String
+  direction    String // "IN" | "OUT"
+  medianAmount Decimal  @db.Decimal(18, 2)
+  periodDays   Decimal  @db.Decimal(6, 2)
+  occurrences  Int
+  firstSeen    DateTime
+  lastSeen     DateTime
+  nextExpected DateTime
+  status       String // "ACTIVE" | "MISSED" | "ENDED"
+  detail       Json?
+  updatedAt    DateTime @updatedAt
+
+  @@index([status])
+  @@index([accountLabel, counterparty])
+}

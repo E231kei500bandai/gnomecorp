@@ -1,0 +1,14 @@
+GnomeCorp - third-party notices
+
+This repository bundles third-party assets under their own licenses.
+
+Twemoji emoji graphics
+  Files:   apps/stack/public/emoji/*.svg
+  Source:  https://github.com/jdecked/twemoji (v15.1.0)
+  Artwork: Copyright 2020 Twitter, Inc and other contributors
+  License: CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+  CC-BY requires attribution wherever the artwork is used. Keep the
+  apps/stack/public/emoji/ATTRIBUTION.txt file and the site footer credit
+  intact if you redistribute or deploy.
+
+All other code in this repository is released under the MIT License (see LICENSE).

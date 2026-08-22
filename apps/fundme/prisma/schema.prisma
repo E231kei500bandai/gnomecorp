@@ -1,0 +1,689 @@
+// GnomeFundMe - Prisma schema
+// Money is ALWAYS Decimal(18,2) - never Float. See src/lib/money.ts.
+// Double-entry ledger: every LedgerTxn's postings sum to zero.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// --- Auth.js (NextAuth v5) adapter models ---
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  role          Role      @default(USER)
+  // Discord profile snapshot
+  discordId     String?   @unique
+  // Public creator profile. There is no custom display name: a player's name
+  // everywhere is their linked Minecraft username (see name resolvers). Only the
+  // bio is user-editable.
+  bio           String?   @db.VarChar(500)
+  avatarUrl     String?
+  // Gamification (driven by contributing; see src/lib/xp.ts / cosmetics.ts / badges.ts)
+  xp                  Int     @default(0) // lifetime XP
+  totalContributed    Decimal @default(0) @db.Decimal(18, 2) // Σ net of non-refunded contributions (leaderboard rank)
+  contributionCount   Int     @default(0)
+  nameColor           String? // equipped cosmetic id (null = default)
+  nameEffect          String?
+  featuredBadge       String?
+  hideFromLeaderboard Boolean @default(false)
+  // Moderation: a suspended user is locked out of the whole site (sign-in lands
+  // on a lockout screen, every server action rejects them), is dropped from the
+  // public leaderboard, and has all their campaigns taken down. Set/cleared from
+  // the admin players panel. See src/lib/actions/admin.ts (suspendUserAction).
+  suspendedAt     DateTime?
+  suspendedReason String?   @db.VarChar(500)
+  suspendedById   String? // admin (User.id) who suspended; informational only
+  // ToS
+  acceptedTosAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts      Account[]
+  sessions      Session[]
+  minecraftLink MinecraftLink?
+  ledgerAccount LedgerAccount?
+  verifications LinkVerification[]
+  withdrawals   Withdrawal[]
+
+  // Crowdfunding
+  campaigns        Campaign[]       @relation("CampaignOwner")
+  contributions    Contribution[]
+  campaignUpdates  CampaignUpdate[]
+  payoutsRequested CampaignPayout[] @relation("PayoutRequester")
+  reportsFiled     Report[]         @relation("ReportReporter")
+
+  @@index([hideFromLeaderboard, totalContributed])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// Authorization roles. USER = default (no admin surface). The middle roles are
+// read-only with scoping (see src/lib/rbac.ts); ADMIN is full read+write
+// operational admin; SUPER_ADMIN is the owner: unremovable, rooted in the
+// SUPER_ADMIN_MC_UUIDS env allowlist, and the only role that manages other roles.
+enum Role {
+  USER
+  MODERATOR // read + respond to content reports only
+  NETWORK_STAFF // DemocracyCraft staff: read-only, full audit visibility
+  GOVERNMENT_OFFICIAL // read-only; same scope as NETWORK_STAFF (kept distinct for audit labeling)
+  LEGAL // read-only across operational areas (not site control or admin management)
+  ADMIN // full operational admin (read+write); assignable/removable
+  SUPER_ADMIN // the owner; unremovable; manages ADMINs
+}
+
+// --- Minecraft linking & verification ---
+
+model MinecraftLink {
+  id         String     @id @default(cuid())
+  userId     String     @unique
+  uuid       String     @unique // Minecraft UUID (verified owner)
+  playerName String
+  status     LinkStatus @default(ACTIVE)
+  linkedAt   DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum LinkStatus {
+  ACTIVE
+  REVOKED
+}
+
+// A pending "pay this exact unique amount to GnomeFundMe to prove ownership" challenge.
+// Uniqueness of `amount` among non-expired PENDING rows is enforced in app logic
+// (verification.ts), not by a DB constraint, so amounts can be recycled later.
+model LinkVerification {
+  id               String             @id @default(cuid())
+  userId           String
+  amount           Decimal            @db.Decimal(18, 2)
+  status           VerificationStatus @default(PENDING)
+  expiresAt        DateTime
+  resolvedUuid     String? // initiatorUuid of the matching incoming posting
+  resolvedName     String?
+  depositPostingId BigInt? // DCAPI postingId that satisfied the challenge
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, amount])
+  @@index([userId])
+}
+
+enum VerificationStatus {
+  PENDING
+  RESOLVED
+  EXPIRED
+  CANCELLED
+}
+
+// --- Double-entry ledger ---
+
+// Accounts:
+//   USER         - one per user, their wallet balance (key=null, userId set)
+//   CAMPAIGN     - per-campaign escrow of net funds raised (key="CAMPAIGN:<campaignId>")
+//   FEE          - accumulated 2% platform-fee revenue (key="FEE")
+//   OPERATING    - owner capital / float seeded at bootstrap (key="OPERATING")
+//   EXTERNAL     - boundary with the real Minecraft economy (key="EXTERNAL")
+//   UNATTRIBUTED - incoming money we can't attribute yet (key="UNATTRIBUTED")
+model LedgerAccount {
+  id        String            @id @default(cuid())
+  type      LedgerAccountType
+  userId    String?           @unique
+  key       String?           @unique // for singleton / per-campaign accounts
+  balance   Decimal           @default(0) @db.Decimal(18, 2)
+  // USER-wallet hold clock: when the balance first went positive from zero, so the hourly
+  // auto-return sweep can bounce funds that have sat too long (minimize custody / balance tax).
+  // Age from first inflow, never reset by later deposits/spends; cleared to null when the wallet
+  // drains to zero. Maintained by the ledger adapter's afterAccountUpdate hook; USER-only.
+  fundsHeldSince DateTime?
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  user     User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  postings LedgerPosting[]
+
+  @@index([type, fundsHeldSince])
+}
+
+enum LedgerAccountType {
+  USER
+  CAMPAIGN
+  FEE
+  OPERATING
+  EXTERNAL
+  UNATTRIBUTED
+}
+
+model LedgerTxn {
+  id        String        @id @default(cuid())
+  type      LedgerTxnType
+  memo      String?
+  metadata  Json?
+  createdAt DateTime      @default(now())
+
+  postings   LedgerPosting[]
+  withdrawal Withdrawal?
+
+  @@index([createdAt])
+}
+
+enum LedgerTxnType {
+  DEPOSIT // real money in -> USER wallet
+  WITHDRAWAL // USER wallet (or firm FEE/OPERATING) -> real money out
+  CONTRIBUTION // USER wallet -> CAMPAIGN escrow (+ FEE)
+  PAYOUT // CAMPAIGN escrow -> real money out (creator payout)
+  SEED // bootstrap: seed OPERATING with custodial baseline
+  ADJUSTMENT // refunds, manual firm outflow mirror, corrections
+  ESCHEAT // abandoned CAMPAIGN escrow reclassified to the owner's USER wallet (internal; never touches EXTERNAL)
+  TAX // recurring server balance tax, apportioned pro-rata across held funds -> EXTERNAL
+}
+
+// Inbound estate transfer (cross-site money-in from another Gnome firm), credited
+// to a user's wallet. Idempotent on the GnomePay-supplied key so a retried leg
+// never double-credits.
+model MoneyCredit {
+  id             String   @id @default(cuid())
+  userId         String
+  amount         Decimal  @db.Decimal(18, 2)
+  idempotencyKey String   @unique
+  ledgerTxnId    String?
+  ref            String?
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+}
+
+model LedgerPosting {
+  id           String   @id @default(cuid())
+  txnId        String
+  accountId    String
+  amount       Decimal  @db.Decimal(18, 2) // signed: credit (+) / debit (-)
+  balanceAfter Decimal  @db.Decimal(18, 2)
+  // Denormalized from the parent txn so period/as-of reporting queries need no
+  // join. postTransaction writes it equal to LedgerTxn.createdAt; a migration
+  // backfilled pre-existing rows. See src/lib/financials.ts (balancesAsOf).
+  createdAt    DateTime @default(now())
+  // Monotonic insertion order: the deterministic intra-timestamp tiebreak for
+  // as-of balance reconstruction. createdAt is not unique (batch ingest shares a
+  // timestamp) and cuids are not chronological, so as-of ordering breaks ties on
+  // this DB-assigned sequence. Never set by app code.
+  seq          BigInt   @unique @default(autoincrement())
+
+  txn     LedgerTxn     @relation(fields: [txnId], references: [id], onDelete: Cascade)
+  account LedgerAccount @relation(fields: [accountId], references: [id])
+
+  @@index([accountId])
+  @@index([txnId])
+  @@index([accountId, createdAt])
+}
+
+// --- Treasury ingestion bookkeeping ---
+
+// Idempotency guard: one row per DCAPI posting we've already processed.
+model ProcessedPosting {
+  postingId     BigInt    @id // DCAPI TransactionItem.postingId
+  txnId         BigInt?
+  kind          String // DEPOSIT | VERIFICATION | UNATTRIBUTED | WITHDRAWAL_CONFIRM | PAYOUT_CONFIRM | FIRM_WITHDRAWAL_CONFIRM | FIRM_REVENUE | FIRM_OUTFLOW | IGNORED | QUARANTINED
+  amount        Decimal?  @db.Decimal(18, 2)
+  initiatorUuid String?
+  ledgerTxnId   String?
+  resolvedAt    DateTime? // when a parked UNATTRIBUTED deposit was later credited to a linked user
+  createdAt     DateTime  @default(now())
+
+  @@index([kind, resolvedAt])
+}
+
+// Singleton cursor for the poller.
+model IngestCursor {
+  id            Int       @id @default(1)
+  lastPostingId BigInt?
+  lastPolledAt  DateTime?
+  updatedAt     DateTime  @updatedAt
+}
+
+// Singleton site-wide kill switch (admin "Site control"). When `shutdown` is on,
+// every non-admin visitor sees the lockout screen with this message + colour.
+model SiteSettings {
+  id          Int      @id @default(1)
+  shutdown    Boolean  @default(false)
+  headline    String?
+  message     String?
+  bgColor     String?
+  // Payments-paused mode: a softer switch that blocks Treasury cash-in/out
+  // (deposits + withdrawals/payouts) but leaves browsing, contributing, and
+  // posting updates working. Shows a banner instead of locking the whole site.
+  paymentsPaused  Boolean  @default(false)
+  paymentsMessage String?
+  // Featured media pinned to the very top of the public site (admin "Site control").
+  // An uploaded image or video shown above everything; `topMediaType` is the MIME
+  // (render decides <img> vs <video> by whether it starts with "video/").
+  topMediaEnabled  Boolean @default(false)
+  topMediaUrl      String?
+  topMediaType     String?
+  topMediaAlt      String?
+  topMediaLink     String? // optional click-through (internal "/..." or "https://..."); images only
+  topMediaAutoplay Boolean @default(true) // video: autoplay (forces muted for browser compatibility)
+  topMediaLoop     Boolean @default(true) // video: loop
+  // Worker-managed: set when the DCAPI Treasury is unreachable (auto-locks
+  // payments), cleared when it's back. Separate from the manual toggles so the
+  // auto-lock never clobbers a manual one (effective = manual OR this).
+  treasuryDown    Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+}
+
+// --- Withdrawals (USER wallet -> player) ---
+
+model Withdrawal {
+  id             String           @id @default(cuid())
+  userId         String
+  amount         Decimal          @db.Decimal(18, 2)
+  toUuid         String
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  ledgerTxnId    String?          @unique
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTxn LedgerTxn? @relation(fields: [ledgerTxnId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+}
+
+enum WithdrawalStatus {
+  PENDING
+  SENT
+  FAILED
+  NEEDS_RECONCILE
+}
+
+// Operator-initiated withdrawal of firm funds (FEE revenue first, then OPERATING
+// capital) to any MC player. Mirrors Withdrawal's reserve-then-send flow.
+model FirmWithdrawal {
+  id             String           @id @default(cuid())
+  adminId        String
+  targetUuid     String
+  targetName     String?
+  amount         Decimal          @db.Decimal(18, 2)
+  fromFee        Decimal          @db.Decimal(18, 2)
+  fromOperating  Decimal          @db.Decimal(18, 2)
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  ledgerTxnId    String?          @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([status])
+}
+
+// Player-initiated payout of their OWN wallet balance to any firm by name. The
+// firm is existence-checked via the to-firm 0-amount oracle before any reserve;
+// we cannot prove who OWNS the firm, so the UI requires an irreversibility ack.
+// Mirrors Withdrawal's reserve-then-send flow (USER wallet -> EXTERNAL, then a
+// real to-firm transfer). Self-contained (no FK relations) so the money record
+// survives user deletion, and the poller MUST match dcapiTxnId -> confirm only.
+model FirmPayout {
+  id             String           @id @default(cuid())
+  userId         String
+  amount         Decimal          @db.Decimal(18, 2)
+  toFirm         String
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  ledgerTxnId    String?          @unique
+  dcapiTxnId     BigInt?
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([userId])
+  @@index([status])
+}
+
+// --- Crowdfunding ---
+
+model Campaign {
+  id               String          @id @default(cuid())
+  slug             String          @unique
+  ownerId          String
+  title            String
+  summary          String          @db.VarChar(280) // short tagline
+  story            String          @db.Text // markdown long description
+  category         String
+  coverImageUrl    String?
+  coverPos         String? // JSON {x,y,z}: cover-image focal point + zoom (see src/lib/cover.ts); null = centered
+  goalAmount       Decimal?        @db.Decimal(18, 2) // null = open-ended (no fixed goal)
+  deadline         DateTime? // informational only (keep-what-you-raise)
+  status           CampaignStatus  @default(ACTIVE)
+  beneficiaryType  BeneficiaryType @default(SELF)
+  payoutUuid       String? // resolved MC uuid funds pay out to (defaults to owner's link)
+  payoutName       String?
+  payoutAccountId  BigInt? // for beneficiaryType ACCOUNT: the raw Treasury account that receives payouts
+  // When true, the worker forwards the escrow to the destination as donations
+  // arrive (near pass-through) instead of waiting for an owner-triggered payout.
+  // Default on: every campaign auto-forwards so contributions reach the recipient within a
+  // cycle and little is held custodially. Auto-disabled (set false) only when a forward
+  // deterministically fails (e.g. a broken payout destination), stranding escrow until an
+  // admin/owner fixes it. See src/lib/campaign-payouts.ts.
+  autoForward      Boolean @default(true)
+  // Denormalized totals (updated atomically in the contribute txn) for cheap reads.
+  raisedGross      Decimal         @default(0) @db.Decimal(18, 2) // Σ contribution.gross (progress bar)
+  raisedNet        Decimal         @default(0) @db.Decimal(18, 2) // Σ contribution.net (what the campaign got)
+  contributorCount Int             @default(0)
+  featured         Boolean         @default(false)
+  // True when this campaign was taken down only as a side effect of suspending
+  // its owner. Lets an owner-unsuspend restore exactly these (and not campaigns
+  // an admin suspended on their own merits). See suspendUserAction.
+  suspendedWithOwner Boolean       @default(false)
+  // Admin-written explanation shown to the owner when a campaign is SUSPENDED
+  // (cleared when it's unsuspended/approved). See campaignAdminAction.
+  suspendedReason    String?       @db.VarChar(500)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  owner         User             @relation("CampaignOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  contributions Contribution[]
+  updates       CampaignUpdate[]
+  payouts       CampaignPayout[]
+  rewardTiers   RewardTier[]
+  apiKeys       CampaignApiKey[]
+
+  @@index([status])
+  @@index([ownerId])
+  @@index([category])
+  @@index([featured])
+  @@index([createdAt])
+  @@index([status, raisedGross])
+}
+
+enum CampaignStatus {
+  DRAFT // saved but not published
+  PENDING_REVIEW // awaiting admin approval (when REQUIRE_CAMPAIGN_APPROVAL is on)
+  ACTIVE // live and accepting contributions
+  PAUSED // creator paused contributions
+  SUSPENDED // admin took it down
+  CLOSED // creator closed / finished
+}
+
+enum BeneficiaryType {
+  SELF // funds pay out to the creator's own linked MC account
+  OTHER // creator is raising on behalf of another named player
+  ACCOUNT // funds pay out to a raw Treasury account id (e.g. a government department); admin-curated only
+}
+
+// One contribution = an INTERNAL ledger move (contributor wallet -> campaign
+// escrow). No Treasury call, and no platform fee. See src/lib/actions/contribute.ts.
+model Contribution {
+  id            String   @id @default(cuid())
+  campaignId    String
+  contributorId String
+  gross         Decimal  @db.Decimal(18, 2) // the gift amount counted toward the campaign
+  net           Decimal  @db.Decimal(18, 2) // what the campaign receives (== gross; no fee)
+  message       String?   @db.VarChar(500)
+  anonymous     Boolean   @default(false)
+  ledgerTxnId   String?   @unique
+  refundedAt    DateTime? // set when an admin refunds this contribution (escrow -> contributor wallet)
+  fulfilledAt   DateTime? // set by the campaign owner once a claimed reward has been delivered (null = not delivered / no reward)
+  rewardTierId  String? // optional reward tier the contributor selected
+  createdAt     DateTime  @default(now())
+
+  campaign    Campaign    @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contributor User        @relation(fields: [contributorId], references: [id], onDelete: Cascade)
+  rewardTier  RewardTier? @relation(fields: [rewardTierId], references: [id])
+
+  @@index([campaignId])
+  @@index([contributorId])
+  @@index([createdAt])
+}
+
+// A reward tier a creator offers (Kickstarter-style): contribute at least
+// `minAmount` to claim it. `limit` optionally caps the number of backers.
+model RewardTier {
+  id          String   @id @default(cuid())
+  campaignId  String
+  title       String
+  description String   @db.Text
+  minAmount   Decimal  @db.Decimal(18, 2)
+  limit       Int? // max backers (null = unlimited)
+  claimed     Int      @default(0)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  campaign      Campaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contributions Contribution[]
+
+  @@index([campaignId])
+}
+
+// Owner-issued, campaign-scoped key for the backer recognition API (/api/v1).
+// The bearer credential is `<tokenId>.<secret>`; only sha-256(secret) is stored
+// and the plaintext is shown once at creation. Revocation is a row flip. The
+// key reads exactly what the owner already sees on the manage page (plus the
+// fulfilledAt toggle); it never exposes backer Discord IDs.
+model CampaignApiKey {
+  id          String       @id @default(cuid())
+  campaignId  String
+  tokenId     String       @unique // public key id (gfm_ + hex), safe to display
+  tokenHash   String // sha-256 hex of the secret
+  label       String?      @db.VarChar(60)
+  status      ApiKeyStatus @default(ACTIVE)
+  createdById String // owner (User.id) who issued it; informational only
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime     @default(now())
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId])
+}
+
+enum ApiKeyStatus {
+  ACTIVE
+  REVOKED
+}
+
+model CampaignUpdate {
+  id         String   @id @default(cuid())
+  campaignId String
+  authorId   String
+  title      String?
+  body       String   @db.Text
+  createdAt  DateTime @default(now())
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  author   User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId])
+}
+
+// Creator payout of a campaign's escrow to a player. Mirrors Withdrawal's
+// reserve-then-send flow with an idempotency key. See src/lib/campaign-payouts.ts.
+model CampaignPayout {
+  id             String           @id @default(cuid())
+  campaignId     String
+  requestedById  String
+  amount         Decimal          @db.Decimal(18, 2)
+  toUuid         String? // player destination (to-player payout); null for an ACCOUNT payout
+  toAccountId    BigInt? // raw Treasury account destination (ACCOUNT payout); null for a player payout
+  toName         String?
+  status         WithdrawalStatus @default(PENDING)
+  idempotencyKey String           @unique
+  dcapiTxnId     BigInt?
+  ledgerTxnId    String?          @unique
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  campaign    Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  requestedBy User     @relation("PayoutRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+
+  @@index([campaignId])
+  @@index([status])
+}
+
+// --- Audit ---
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorType  String // SYSTEM | USER | ADMIN
+  actorId    String?
+  action     String
+  targetType String?
+  targetId   String?
+  data       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([action])
+  @@index([actorId])
+  @@index([createdAt])
+  @@index([targetType, targetId]) // per-subject dossier / investigation lookups
+}
+
+// --- Financial reporting (period-scoped, self-proving from the ledger) ---
+
+// A persisted snapshot of the custodial reconciliation (src/lib/reconcile.ts) at a
+// point in time. reconcile() is a LIVE check: it calls the Treasury API for the
+// real firm balance and reads the CURRENT in-flight (reserved-but-unsent) outflows,
+// neither of which can be reconstructed for a past date. So a month-end
+// reconciliation must be snapshotted at close. `ok` is recorded honestly - a drift
+// month stays ok=false; the series is never doctored. See persistReconciliation().
+model Reconciliation {
+  id              String   @id @default(cuid())
+  asOf            DateTime // the close instant this snapshot represents
+  realFirmBalance Decimal  @db.Decimal(18, 2)
+  internalClaims  Decimal  @db.Decimal(18, 2)
+  inFlight        Decimal  @db.Decimal(18, 2)
+  expected        Decimal  @db.Decimal(18, 2)
+  drift           Decimal  @db.Decimal(18, 2)
+  ok              Boolean
+  byType          Json?
+  note            String?
+  createdAt       DateTime @default(now())
+
+  @@index([asOf])
+}
+
+// A frozen, immutable financial report pack for a period (the tax-exemption
+// packet: balance sheet + statement of activities + cash flows + trial balance +
+// reconciliation snapshot). Retained so an auditor can see the exact figures filed,
+// even though every statement also recomputes on demand from the append-only
+// ledger. `contentHash` is a SHA-256 over the canonical `statements` JSON, so any
+// later tampering is detectable. See scripts/generate-month-pack.ts.
+model ReportPack {
+  id            String    @id @default(cuid())
+  periodKey     String // e.g. "2026-06" or "initial"
+  kind          String // "initial" | "monthly" | "custom"
+  label         String
+  periodStart   DateTime?
+  periodEnd     DateTime?
+  contentHash   String // sha256 hex of the canonical statements JSON
+  statements    Json
+  generatedById String?
+  createdAt     DateTime  @default(now())
+
+  @@index([periodKey])
+  @@index([kind])
+}
+
+// Accounting classification overlay for ledger transactions whose economic nature
+// cannot be inferred from the ledger alone. A manual firm outflow (OPERATING ->
+// EXTERNAL) looks identical whether it is a government fine (expense), a business
+// cost (expense), or an owner draw (capital distribution) - only human coding
+// distinguishes them. An admin codes such a txn here; the reporting engine reads
+// it to place the amount on the correct Statement of Activities line. The original
+// ledger stays immutable; this is a separate, auditable annotation (one per txn).
+model TxnCategory {
+  id          String   @id @default(cuid())
+  txnId       String   @unique // LedgerTxn.id (loose ref; the ledger is never deleted)
+  category    String // accounting class: "expense" | "distribution"
+  label       String // Statement of Activities line label, e.g. "Fines and penalties"
+  note        String? // detail / justification (e.g. the Treasury memo)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// --- Content reports (reactive moderation) ---
+
+enum ReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+enum ReportTargetType {
+  CAMPAIGN
+  USER
+}
+
+// A user-filed report against a campaign or another user. Sits OPEN in the
+// moderator queue (/admin/reports) until a moderator/admin resolves or dismisses
+// it. `targetId` is the campaign id or user id (no FK so the report survives target
+// deletion; the queue resolves the label at read time).
+model Report {
+  id           String           @id @default(cuid())
+  reporterId   String
+  targetType   ReportTargetType
+  targetId     String
+  reason       String           @db.VarChar(1000)
+  status       ReportStatus     @default(OPEN)
+  resolution   String?          @db.VarChar(1000)
+  resolvedById String?
+  resolvedAt   DateTime?
+  createdAt    DateTime         @default(now())
+
+  reporter User @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([targetType, targetId])
+  @@index([reporterId])
+}

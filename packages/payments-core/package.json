@@ -1,0 +1,14 @@
+{
+  "name": "@gnomecorp/payments-core",
+  "version": "0.0.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@gnomecorp/money": "*",
+    "decimal.js": "^10.6.0"
+  }
+}
